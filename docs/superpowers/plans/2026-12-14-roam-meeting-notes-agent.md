@@ -3472,10 +3472,12 @@ class WindowsAudioBackend:
 """Interface no Windows: ícone na bandeja, atalho global, notificações e diálogo de título."""
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import threading
 import tkinter as tk
+from collections.abc import Callable
 from pathlib import Path
 
 import keyboard
@@ -3546,6 +3548,36 @@ def _icon_image(recording: bool) -> Image.Image:
 
 
 DEFAULT_HOTKEY = "ctrl+alt+r"
+WM_REFRESH = 0x0400 + 20  # WM_USER + 20 (o pystray usa +10 e +11)
+
+
+class _TrayIcon(pystray.Icon):
+    """Ícone cuja atualização sempre roda na thread da bandeja.
+
+    No Windows, o pystray recria o menu (DestroyMenu) sem trava; chamado de outra thread
+    enquanto o menu está aberto, o menu pode quebrar. Por isso as outras threads só postam
+    uma mensagem para a janela da bandeja, e a atualização acontece no laço de mensagens dela.
+    """
+
+    def __init__(self, *args, on_refresh, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_refresh = on_refresh
+        handlers = getattr(self, "_message_handlers", None)  # interno do pystray (backend win32)
+        self._can_post = isinstance(handlers, dict)
+        if self._can_post:
+            handlers[WM_REFRESH] = lambda _wparam, _lparam: self._on_refresh()
+
+    def request_refresh(self) -> None:
+        hwnd = getattr(self, "_hwnd", None)
+        if self._can_post and hwnd:
+            ctypes.windll.user32.PostMessageW(hwnd, WM_REFRESH, 0, 0)
+        else:  # ícone ainda não está rodando (ou outro backend do pystray)
+            self._on_refresh()
+
+
+def _in_background(fn: Callable[[], None]) -> Callable[[], None]:
+    """Ação do menu fora da thread da bandeja: iniciar/parar pode levar alguns segundos."""
+    return lambda: threading.Thread(target=fn, daemon=True).start()
 
 
 def run_tray(config: Config, controller: Controller, notifier: ToastNotifier) -> None:
@@ -3576,24 +3608,25 @@ def run_tray(config: Config, controller: Controller, notifier: ToastNotifier) ->
 
         threading.Thread(target=finish, daemon=True).start()
 
-    icon = pystray.Icon(
-        "meet-notes",
-        _icon_image(False),
-        APP_NAME,
-        menu=pystray.Menu(
-            pystray.MenuItem(toggle_label, lambda: controller.toggle(), default=True),
-            pystray.MenuItem("Abrir pasta de reuniões", open_folder),
-            pystray.MenuItem(pending_label, lambda: controller.process_pending(), visible=has_pending),
-            pystray.MenuItem("Sair", quit_app),
-        ),
-    )
-
-    def refresh() -> None:
+    def refresh() -> None:  # sempre na thread da bandeja (ver _TrayIcon)
         icon.icon = _icon_image(controller.is_recording)
         icon.title = f"{APP_NAME} — gravando" if controller.is_recording else APP_NAME
         icon.update_menu()
 
-    controller.on_change = refresh
+    icon = _TrayIcon(
+        "meet-notes",
+        _icon_image(False),
+        APP_NAME,
+        menu=pystray.Menu(
+            pystray.MenuItem(toggle_label, _in_background(controller.toggle), default=True),
+            pystray.MenuItem("Abrir pasta de reuniões", open_folder),
+            pystray.MenuItem(pending_label, _in_background(controller.process_pending), visible=has_pending),
+            pystray.MenuItem("Sair", quit_app),
+        ),
+        on_refresh=refresh,
+    )
+
+    controller.on_change = icon.request_refresh
     icon.run()
 
 
