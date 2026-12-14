@@ -93,6 +93,7 @@ def test_build_command_disables_tools_and_mcp(tmp_path):
     assert INSTRUCTION.isascii()
     assert cmd[cmd.index("--tools") + 1] == ""
     assert cmd[cmd.index("--disallowedTools") + 1] == "mcp__*"
+    assert "--strict-mcp-config" in cmd and "--mcp-config" not in cmd
     assert cmd[cmd.index("--model") + 1] == "opus"
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == SCHEMA
     assert "--no-session-persistence" in cmd
@@ -132,6 +133,13 @@ def test_gives_up_after_all_retries(tmp_path):
 def test_invalid_structured_output_is_retried(tmp_path):
     run = FakeRun(_ok({"titulo_sugerido": "x"}), _ok())
     assert _summarizer(tmp_path, run).summarize("t").title == "Planejamento do Q1"
+
+
+def test_malformed_items_and_non_object_output_are_retried(tmp_path):
+    bad_item = dict(FULL, decisoes=[{"texto": "sem minuto"}])
+    run = FakeRun(_ok(bad_item), ("null", 0), _ok())
+    assert _summarizer(tmp_path, run).summarize("t").title == "Planejamento do Q1"
+    assert len(run.calls) == 3
 
 
 def test_missing_structured_output_fails_immediately(tmp_path):

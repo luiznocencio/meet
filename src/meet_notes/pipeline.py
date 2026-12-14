@@ -19,7 +19,7 @@ from meet_notes.session import (
     save_cache,
 )
 from meet_notes.summarizer import SummaryError
-from meet_notes.writer import base_name, write_summary, write_transcript
+from meet_notes.writer import base_name, unique_path, write_summary, write_transcript
 
 log = logging.getLogger(__name__)
 
@@ -67,10 +67,8 @@ class Pipeline:
             utterances, speech = merge(mine, others), total_speech_seconds(mine, others)
             save_cache(session_dir, utterances, speech)
 
-        if meta.transcript_file:  # transcrição de uma tentativa anterior sem resumo
-            (out / meta.transcript_file).unlink(missing_ok=True)
-
         if speech < MIN_SPEECH_S:
+            self._drop_previous_transcript(meta)
             path = write_transcript(out, meta, meta.title, utterances)
             self._cleanup(session_dir, base_name(meta.started_at, meta.title))
             return PipelineResult(STATUS_NO_SPEECH, path, message="Nada relevante gravado.")
@@ -79,16 +77,26 @@ class Pipeline:
             summary = self._summarizer.summarize(to_transcript_text(utterances))
         except SummaryError as e:
             log.warning("Resumo pendente para %s: %s", session_dir.name, e)
+            self._drop_previous_transcript(meta)
             path = write_transcript(out, meta, meta.title, utterances)
             meta.transcript_file = path.name
             meta.save(session_dir / META_FILE)
             return PipelineResult(STATUS_PENDING, path, message=str(e))
 
         title = meta.title or summary.title
+        self._drop_previous_transcript(meta)
         transcript = write_transcript(out, meta, title, utterances)
         summary_path = write_summary(out, meta, title, summary.markdown, transcript)
         self._cleanup(session_dir, base_name(meta.started_at, title))
         return PipelineResult(STATUS_OK, transcript, summary_path)
+
+    def _drop_previous_transcript(self, meta) -> None:
+        """Apaga a transcrição de uma tentativa anterior sem resumo, logo antes de gravar a nova.
+
+        Fica na pasta durante a chamada ao Claude, para não sumir se o app fechar no meio.
+        """
+        if meta.transcript_file:
+            (self._config.output_dir / meta.transcript_file).unlink(missing_ok=True)
 
     def _cleanup(self, session_dir: Path, name: str) -> None:
         if self._config.keep_audio:
@@ -97,5 +105,10 @@ class Pipeline:
             for wav, label in ((ME_WAV, "voce"), (OTHERS_WAV, "outros")):
                 src = session_dir / wav
                 if src.exists():
-                    shutil.move(str(src), audio_dir / f"{name} - {label}.wav")
-        shutil.rmtree(session_dir)
+                    shutil.move(str(src), unique_path(audio_dir / f"{name} - {label}.wav"))
+        # Sem sessao.json a sessão deixa de ser pendente, mesmo que a pasta não possa ser apagada
+        # (no Windows, um antivírus pode estar segurando um arquivo).
+        (session_dir / META_FILE).unlink(missing_ok=True)
+        shutil.rmtree(session_dir, ignore_errors=True)
+        if session_dir.exists():
+            log.warning("Não deu para apagar a pasta da sessão %s; apague-a manualmente.", session_dir.name)

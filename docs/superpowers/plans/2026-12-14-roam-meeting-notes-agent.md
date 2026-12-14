@@ -14,7 +14,7 @@
 
 - Python `>=3.11` (usar 3.12 no Windows). Desenvolvimento e testes unitários rodam em qualquer SO; o app só roda no Windows.
 - O áudio nunca sai do PC. Só o texto da transcrição é enviado ao Claude.
-- Resumo pelo Claude Code: `claude -p <instrução ASCII> --output-format json --json-schema <SCHEMA> --tools "" --disallowedTools "mcp__*" --no-session-persistence --model <modelo_claude> --system-prompt-file <arquivo>`, transcrição pela entrada padrão, resultado em `structured_output`. Rodar em `%LOCALAPPDATA%\meet-notes\claude-cwd` (pasta vazia). Não usar `--bare` (ele não usa o login da assinatura). Modelo padrão: `opus`.
+- Resumo pelo Claude Code: `claude -p <instrução ASCII> --output-format json --json-schema <SCHEMA> --tools "" --strict-mcp-config --disallowedTools "mcp__*" --no-session-persistence --model <modelo_claude> --system-prompt-file <arquivo>`, transcrição pela entrada padrão, resultado em `structured_output`. Rodar em `%LOCALAPPDATA%\meet-notes\claude-cwd` (pasta vazia). Não usar `--bare` (ele não usa o login da assinatura). Modelo padrão: `opus`.
 - Sem chave de API e sem a dependência `anthropic`: o Claude Code usa o login do usuário.
 - Servidor MCP `reunioes` (stdio, `mcp>=2.3`, `from mcp.server import MCPServer`): só leitura, 4 ferramentas (`listar_reunioes`, `ler_resumo`, `ler_transcricao`, `buscar`), anotadas com `read_only_hint=True`. Nunca escrever no stdout (log no stderr).
 - Whisper: `large-v3-turbo` em `cuda`/`float16`; reserva `small` em `cpu`/`int8`. Filtro VAD ligado.
@@ -1057,6 +1057,7 @@ def test_build_command_disables_tools_and_mcp(tmp_path):
     assert INSTRUCTION.isascii()
     assert cmd[cmd.index("--tools") + 1] == ""
     assert cmd[cmd.index("--disallowedTools") + 1] == "mcp__*"
+    assert "--strict-mcp-config" in cmd and "--mcp-config" not in cmd
     assert cmd[cmd.index("--model") + 1] == "opus"
     assert json.loads(cmd[cmd.index("--json-schema") + 1]) == SCHEMA
     assert "--no-session-persistence" in cmd
@@ -1096,6 +1097,13 @@ def test_gives_up_after_all_retries(tmp_path):
 def test_invalid_structured_output_is_retried(tmp_path):
     run = FakeRun(_ok({"titulo_sugerido": "x"}), _ok())
     assert _summarizer(tmp_path, run).summarize("t").title == "Planejamento do Q1"
+
+
+def test_malformed_items_and_non_object_output_are_retried(tmp_path):
+    bad_item = dict(FULL, decisoes=[{"texto": "sem minuto"}])
+    run = FakeRun(_ok(bad_item), ("null", 0), _ok())
+    assert _summarizer(tmp_path, run).summarize("t").title == "Planejamento do Q1"
+    assert len(run.calls) == 3
 
 
 def test_missing_structured_output_fails_immediately(tmp_path):
@@ -1273,7 +1281,8 @@ def build_command(exe: str, model: str, prompt_file: Path) -> list[str]:
         "--output-format", "json",
         "--json-schema", json.dumps(SCHEMA, separators=(",", ":")),
         "--tools", "",                  # sem ferramentas: só lê o texto e responde
-        "--disallowedTools", "mcp__*",  # nem servidores MCP (inclusive o de reuniões)
+        "--strict-mcp-config",          # não carrega os servidores MCP do usuário (inclusive o de reuniões)
+        "--disallowedTools", "mcp__*",  # e, por garantia, bloqueia qualquer ferramenta MCP
         "--no-session-persistence",
         "--model", model,
         "--system-prompt-file", str(prompt_file),
@@ -1340,6 +1349,8 @@ class ClaudeCodeSummarizer:
             data = json.loads(proc.stdout)
         except ValueError as e:
             raise _TemporaryError(f"saída inesperada do Claude Code (código {proc.returncode}): {proc.stderr.strip()[:300]}") from e
+        if not isinstance(data, dict):
+            raise _TemporaryError(f"saída inesperada do Claude Code (código {proc.returncode})")
         if proc.returncode != 0 or data.get("is_error"):
             raise _TemporaryError(str(data.get("result", "erro desconhecido"))[:300])
         output = data.get("structured_output")
@@ -1347,15 +1358,15 @@ class ClaudeCodeSummarizer:
             raise SummaryError("O Claude não devolveu o resumo estruturado (pode ter recusado).")
         try:
             output = validate(output)
-        except ValueError as e:
-            raise _TemporaryError(f"resumo fora do formato: {e}") from e
-        return Summary(title=output["titulo_sugerido"].strip(), markdown=render_sections(output))
+            return Summary(title=str(output["titulo_sugerido"]).strip(), markdown=render_sections(output))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise _TemporaryError(f"resumo fora do formato: {e!r}") from e
 ````
 
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_summarizer.py -v`
-Expected: PASS — 11 passed.
+Expected: PASS — 12 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -1623,7 +1634,7 @@ import pytest
 from meet_notes.config import Config
 from meet_notes.models import Segment, SessionMeta, Summary
 from meet_notes.pipeline import STATUS_NO_SPEECH, STATUS_OK, STATUS_PENDING, Pipeline
-from meet_notes.session import META_FILE, ME_WAV, OTHERS_WAV, new_session_dir
+from meet_notes.session import META_FILE, ME_WAV, OTHERS_WAV, new_session_dir, pending_sessions
 from meet_notes.summarizer import SummaryError
 
 START = datetime(2026, 12, 14, 14, 0)
@@ -1702,6 +1713,33 @@ def test_keep_audio_moves_wavs(setup):
     ]
 
 
+def test_keep_audio_never_overwrites_another_meeting(tmp_path):
+    cfg = Config(output_dir=tmp_path / "Reuniões", keep_audio=True)
+    for second, content in ((0, b"primeira"), (30, b"segunda")):
+        start = START.replace(second=second)
+        session = new_session_dir(cfg.output_dir, start)
+        SessionMeta(started_at=start, ended_at=END).save(session / META_FILE)
+        (session / ME_WAV).write_bytes(content)
+        (session / OTHERS_WAV).write_bytes(content)
+        Pipeline(cfg, FakeTranscriber(LONG_MINE, LONG_OTHERS), FakeSummarizer(Summary("T", "x"))).process(session)
+    audio = cfg.output_dir / "audio"
+    assert (audio / "2026-12-14 14h00 - T - voce.wav").read_bytes() == b"primeira"
+    assert (audio / "2026-12-14 14h00 - T - voce (2).wav").read_bytes() == b"segunda"
+
+
+def test_cleanup_failure_does_not_leave_session_pending(setup, monkeypatch):
+    cfg, session = setup()
+
+    def locked(path, ignore_errors=False):  # imita um arquivo preso por outro programa no Windows
+        if not ignore_errors:
+            raise PermissionError("[WinError 32] arquivo em uso")
+
+    monkeypatch.setattr("meet_notes.pipeline.shutil.rmtree", locked)
+    result = Pipeline(cfg, FakeTranscriber(LONG_MINE, LONG_OTHERS), FakeSummarizer(Summary("T", "x"))).process(session)
+    assert result.status == STATUS_OK
+    assert pending_sessions(cfg.output_dir) == []
+
+
 def test_short_meeting_skips_summary(setup):
     cfg, session = setup()
     summarizer = FakeSummarizer()
@@ -1725,7 +1763,17 @@ def test_summary_failure_keeps_session_and_reprocess_uses_cache(setup):
     assert _md_files(cfg) == ["2026-12-14 14h00 - Reunião - transcrição.md"]
     assert SessionMeta.load(session / META_FILE).transcript_file == "2026-12-14 14h00 - Reunião - transcrição.md"
 
+    pending_transcript = cfg.output_dir / "2026-12-14 14h00 - Reunião - transcrição.md"
+    seen = []
+
+    class CheckingSummarizer:
+        def summarize(self, text):  # durante a nova tentativa, a transcrição pendente continua na pasta
+            seen.append(pending_transcript.exists())
+            return Summary("Orçamento", "x")
+
+    pipeline = Pipeline(cfg, transcriber, CheckingSummarizer())
     second = pipeline.process(session)
+    assert seen == [True]
     assert second.status == STATUS_OK
     assert transcriber.calls == 2  # só na primeira vez (uma por trilha)
     assert _md_files(cfg) == [
@@ -1770,7 +1818,7 @@ from meet_notes.session import (
     save_cache,
 )
 from meet_notes.summarizer import SummaryError
-from meet_notes.writer import base_name, write_summary, write_transcript
+from meet_notes.writer import base_name, unique_path, write_summary, write_transcript
 
 log = logging.getLogger(__name__)
 
@@ -1818,10 +1866,8 @@ class Pipeline:
             utterances, speech = merge(mine, others), total_speech_seconds(mine, others)
             save_cache(session_dir, utterances, speech)
 
-        if meta.transcript_file:  # transcrição de uma tentativa anterior sem resumo
-            (out / meta.transcript_file).unlink(missing_ok=True)
-
         if speech < MIN_SPEECH_S:
+            self._drop_previous_transcript(meta)
             path = write_transcript(out, meta, meta.title, utterances)
             self._cleanup(session_dir, base_name(meta.started_at, meta.title))
             return PipelineResult(STATUS_NO_SPEECH, path, message="Nada relevante gravado.")
@@ -1830,16 +1876,26 @@ class Pipeline:
             summary = self._summarizer.summarize(to_transcript_text(utterances))
         except SummaryError as e:
             log.warning("Resumo pendente para %s: %s", session_dir.name, e)
+            self._drop_previous_transcript(meta)
             path = write_transcript(out, meta, meta.title, utterances)
             meta.transcript_file = path.name
             meta.save(session_dir / META_FILE)
             return PipelineResult(STATUS_PENDING, path, message=str(e))
 
         title = meta.title or summary.title
+        self._drop_previous_transcript(meta)
         transcript = write_transcript(out, meta, title, utterances)
         summary_path = write_summary(out, meta, title, summary.markdown, transcript)
         self._cleanup(session_dir, base_name(meta.started_at, title))
         return PipelineResult(STATUS_OK, transcript, summary_path)
+
+    def _drop_previous_transcript(self, meta) -> None:
+        """Apaga a transcrição de uma tentativa anterior sem resumo, logo antes de gravar a nova.
+
+        Fica na pasta durante a chamada ao Claude, para não sumir se o app fechar no meio.
+        """
+        if meta.transcript_file:
+            (self._config.output_dir / meta.transcript_file).unlink(missing_ok=True)
 
     def _cleanup(self, session_dir: Path, name: str) -> None:
         if self._config.keep_audio:
@@ -1848,14 +1904,19 @@ class Pipeline:
             for wav, label in ((ME_WAV, "voce"), (OTHERS_WAV, "outros")):
                 src = session_dir / wav
                 if src.exists():
-                    shutil.move(str(src), audio_dir / f"{name} - {label}.wav")
-        shutil.rmtree(session_dir)
+                    shutil.move(str(src), unique_path(audio_dir / f"{name} - {label}.wav"))
+        # Sem sessao.json a sessão deixa de ser pendente, mesmo que a pasta não possa ser apagada
+        # (no Windows, um antivírus pode estar segurando um arquivo).
+        (session_dir / META_FILE).unlink(missing_ok=True)
+        shutil.rmtree(session_dir, ignore_errors=True)
+        if session_dir.exists():
+            log.warning("Não deu para apagar a pasta da sessão %s; apague-a manualmente.", session_dir.name)
 ````
 
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_pipeline.py -v`
-Expected: PASS — 6 passed.
+Expected: PASS — 8 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -3522,7 +3583,7 @@ pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 - [ ] **Step 7: Rodar a suíte completa e a verificação estática**
 
 Run: `pytest -v`
-Expected: PASS — 83 passed, e `tests/test_integration.py` aparece como skipped/deselected.
+Expected: PASS — 86 passed, e `tests/test_integration.py` aparece como skipped/deselected.
 
 Run: `python -m py_compile src/meet_notes/audio_backend_win.py src/meet_notes/windows_ui.py src/meet_notes/__main__.py`
 Expected: sem saída (os três arquivos compilam).

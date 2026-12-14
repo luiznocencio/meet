@@ -149,7 +149,8 @@ def build_command(exe: str, model: str, prompt_file: Path) -> list[str]:
         "--output-format", "json",
         "--json-schema", json.dumps(SCHEMA, separators=(",", ":")),
         "--tools", "",                  # sem ferramentas: só lê o texto e responde
-        "--disallowedTools", "mcp__*",  # nem servidores MCP (inclusive o de reuniões)
+        "--strict-mcp-config",          # não carrega os servidores MCP do usuário (inclusive o de reuniões)
+        "--disallowedTools", "mcp__*",  # e, por garantia, bloqueia qualquer ferramenta MCP
         "--no-session-persistence",
         "--model", model,
         "--system-prompt-file", str(prompt_file),
@@ -216,6 +217,8 @@ class ClaudeCodeSummarizer:
             data = json.loads(proc.stdout)
         except ValueError as e:
             raise _TemporaryError(f"saída inesperada do Claude Code (código {proc.returncode}): {proc.stderr.strip()[:300]}") from e
+        if not isinstance(data, dict):
+            raise _TemporaryError(f"saída inesperada do Claude Code (código {proc.returncode})")
         if proc.returncode != 0 or data.get("is_error"):
             raise _TemporaryError(str(data.get("result", "erro desconhecido"))[:300])
         output = data.get("structured_output")
@@ -223,6 +226,6 @@ class ClaudeCodeSummarizer:
             raise SummaryError("O Claude não devolveu o resumo estruturado (pode ter recusado).")
         try:
             output = validate(output)
-        except ValueError as e:
-            raise _TemporaryError(f"resumo fora do formato: {e}") from e
-        return Summary(title=output["titulo_sugerido"].strip(), markdown=render_sections(output))
+            return Summary(title=str(output["titulo_sugerido"]).strip(), markdown=render_sections(output))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise _TemporaryError(f"resumo fora do formato: {e!r}") from e

@@ -5,7 +5,7 @@ import pytest
 from meet_notes.config import Config
 from meet_notes.models import Segment, SessionMeta, Summary
 from meet_notes.pipeline import STATUS_NO_SPEECH, STATUS_OK, STATUS_PENDING, Pipeline
-from meet_notes.session import META_FILE, ME_WAV, OTHERS_WAV, new_session_dir
+from meet_notes.session import META_FILE, ME_WAV, OTHERS_WAV, new_session_dir, pending_sessions
 from meet_notes.summarizer import SummaryError
 
 START = datetime(2026, 12, 14, 14, 0)
@@ -84,6 +84,33 @@ def test_keep_audio_moves_wavs(setup):
     ]
 
 
+def test_keep_audio_never_overwrites_another_meeting(tmp_path):
+    cfg = Config(output_dir=tmp_path / "Reuniões", keep_audio=True)
+    for second, content in ((0, b"primeira"), (30, b"segunda")):
+        start = START.replace(second=second)
+        session = new_session_dir(cfg.output_dir, start)
+        SessionMeta(started_at=start, ended_at=END).save(session / META_FILE)
+        (session / ME_WAV).write_bytes(content)
+        (session / OTHERS_WAV).write_bytes(content)
+        Pipeline(cfg, FakeTranscriber(LONG_MINE, LONG_OTHERS), FakeSummarizer(Summary("T", "x"))).process(session)
+    audio = cfg.output_dir / "audio"
+    assert (audio / "2026-12-14 14h00 - T - voce.wav").read_bytes() == b"primeira"
+    assert (audio / "2026-12-14 14h00 - T - voce (2).wav").read_bytes() == b"segunda"
+
+
+def test_cleanup_failure_does_not_leave_session_pending(setup, monkeypatch):
+    cfg, session = setup()
+
+    def locked(path, ignore_errors=False):  # imita um arquivo preso por outro programa no Windows
+        if not ignore_errors:
+            raise PermissionError("[WinError 32] arquivo em uso")
+
+    monkeypatch.setattr("meet_notes.pipeline.shutil.rmtree", locked)
+    result = Pipeline(cfg, FakeTranscriber(LONG_MINE, LONG_OTHERS), FakeSummarizer(Summary("T", "x"))).process(session)
+    assert result.status == STATUS_OK
+    assert pending_sessions(cfg.output_dir) == []
+
+
 def test_short_meeting_skips_summary(setup):
     cfg, session = setup()
     summarizer = FakeSummarizer()
@@ -107,7 +134,17 @@ def test_summary_failure_keeps_session_and_reprocess_uses_cache(setup):
     assert _md_files(cfg) == ["2026-12-14 14h00 - Reunião - transcrição.md"]
     assert SessionMeta.load(session / META_FILE).transcript_file == "2026-12-14 14h00 - Reunião - transcrição.md"
 
+    pending_transcript = cfg.output_dir / "2026-12-14 14h00 - Reunião - transcrição.md"
+    seen = []
+
+    class CheckingSummarizer:
+        def summarize(self, text):  # durante a nova tentativa, a transcrição pendente continua na pasta
+            seen.append(pending_transcript.exists())
+            return Summary("Orçamento", "x")
+
+    pipeline = Pipeline(cfg, transcriber, CheckingSummarizer())
     second = pipeline.process(session)
+    assert seen == [True]
     assert second.status == STATUS_OK
     assert transcriber.calls == 2  # só na primeira vez (uma por trilha)
     assert _md_files(cfg) == [
