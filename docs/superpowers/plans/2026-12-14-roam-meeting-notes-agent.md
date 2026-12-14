@@ -58,6 +58,7 @@ No Windows (PowerShell), na raiz do repositório:
 
 ```powershell
 py -3.12 -m venv .venv
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned   # uma vez, para o PowerShell aceitar o activate
 .venv\Scripts\activate
 ```
 
@@ -1959,7 +1960,7 @@ git commit -m "feat: pipeline transcrever, resumir, gravar e limpar"
   - `recorder.NoAudioDeviceError(Exception)`
   - `recorder.TrackWriter(path)` com `feed(samples, rate, elapsed_end)`, `pad_to(seconds)`, `close(end_seconds)`, `frames_written`
   - `recorder.TrackRecorder(kind, path, backend, clock, t0)` com `open() -> bool`, `step()`, `close()`
-  - `recorder.Recorder(backend, clock=time.monotonic, idle_sleep_s=0.02, open_timeout_s=10.0)` com `start(session_dir) -> list[str]` (trilhas abertas; `NoAudioDeviceError` se nenhuma), `stop()`, `is_recording`
+  - `recorder.Recorder(backend, clock=time.monotonic, idle_sleep_s=0.02, open_timeout_s=10.0, stop_timeout_s=10.0)` com `start(session_dir) -> list[str]` (trilhas abertas; `NoAudioDeviceError` se nenhuma), `stop()`, `is_recording`
 
 - [ ] **Step 1: Escrever o teste que falha** em `tests/test_recorder.py`
 
@@ -2191,6 +2192,22 @@ def test_track_error_is_logged_and_file_closed(tmp_path, caplog, monkeypatch):
         rec.stop()
     assert "parou de gravar" in caplog.text
     assert _frames(tmp_path / ME_WAV) == 0
+
+
+def test_track_that_crashes_while_opening_is_logged_without_waiting(tmp_path, caplog):
+    class BrokenSpeaker(FakeBackend):
+        def default_device(self, kind):
+            if kind == KIND_OTHERS:
+                raise RuntimeError("Error 0x100000001")
+            return super().default_device(kind)
+
+    rec = Recorder(BrokenSpeaker(), idle_sleep_s=0.01)  # open_timeout_s padrão: 10 s
+    started_at = time.monotonic()
+    with caplog.at_level("ERROR"):
+        assert rec.start(tmp_path) == [KIND_ME]
+    assert time.monotonic() - started_at < 2
+    assert "abrir a trilha outros" in caplog.text
+    rec.stop()
 ````
 
 - [ ] **Step 2: Rodar o teste e confirmar que falha**
@@ -2414,23 +2431,21 @@ class Recorder:
         ready = {kind: threading.Event() for kind in TRACK_FILES}
 
         def run(kind: str) -> None:
-            with self._backend.thread_context():
-                track = TrackRecorder(kind, session_dir / TRACK_FILES[kind], self._backend, self._clock, t0)
-                opened[kind] = track.open()
-                ready[kind].set()
-                if not opened[kind]:
-                    return
-                try:
-                    while not stop.is_set():
-                        track.step()
-                        time.sleep(self._idle_sleep_s)
-                except Exception:
-                    log.exception("A trilha %s parou de gravar por um erro", kind)
-                finally:
+            try:
+                with self._backend.thread_context():
+                    track = TrackRecorder(kind, session_dir / TRACK_FILES[kind], self._backend, self._clock, t0)
                     try:
-                        track.close()
+                        opened[kind] = track.open()
                     except Exception:
-                        log.exception("Erro ao fechar a trilha %s", kind)
+                        log.exception("Não foi possível abrir a trilha %s", kind)
+                        opened[kind] = False
+                    ready[kind].set()
+                    if opened[kind]:
+                        self._record(kind, track, stop)
+            except Exception:  # ex.: falha ao inicializar o COM da thread
+                log.exception("Erro na thread da trilha %s", kind)
+            finally:
+                ready[kind].set()  # start() nunca fica esperando à toa
 
         threads = [threading.Thread(target=run, args=(k,), name=f"rec-{k}", daemon=True) for k in TRACK_FILES]
         for t in threads:
@@ -2446,6 +2461,19 @@ class Recorder:
             raise NoAudioDeviceError("Nenhum dispositivo de áudio disponível (som do PC nem microfone).")
         return started
 
+    def _record(self, kind: str, track: TrackRecorder, stop: threading.Event) -> None:
+        try:
+            while not stop.is_set():
+                track.step()
+                time.sleep(self._idle_sleep_s)
+        except Exception:
+            log.exception("A trilha %s parou de gravar por um erro", kind)
+        finally:
+            try:
+                track.close()
+            except Exception:
+                log.exception("Erro ao fechar a trilha %s", kind)
+
     def stop(self) -> None:
         self._stop.set()
         for t in self._threads:
@@ -2458,7 +2486,7 @@ class Recorder:
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_recorder.py -v`
-Expected: PASS — 12 passed.
+Expected: PASS — 13 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -2479,7 +2507,7 @@ git commit -m "feat: gravação das trilhas com lacunas e troca de dispositivo"
 - Consumes: `Config`, `SessionMeta` (Task 1); `new_session_dir`, `pending_sessions`, `META_FILE` (Task 4); `PipelineResult` e status (Task 7); `NoAudioDeviceError` (Task 8).
 - Produces:
   - Protocolo `Notifier`: `info(title, message, open_path: Path | None = None)`, `error(title, message)`
-  - `controller.Controller(config, recorder, pipeline, notifier, ask_title: Callable[[], str | None], now=datetime.now, run_async=<thread>)` com `toggle()`, `start()`, `stop()`, `pending() -> list[Path]`, `process_pending()`, `is_recording`, e o gancho `on_change: Callable[[], None]`
+  - `controller.Controller(config, recorder, pipeline, notifier, ask_title: Callable[[], str | None], now=datetime.now, run_async=<thread>)` com `toggle()`, `start()`, `stop()`, `pending() -> list[Path]`, `process_pending()`, `is_recording`, `is_busy`, `wait_idle(poll_s=0.5)`, e o gancho `on_change: Callable[[], None]`
 
 - [ ] **Step 1: Escrever o teste que falha** em `tests/test_controller.py`
 
@@ -2695,6 +2723,20 @@ def test_concurrent_start_creates_one_session(tmp_path):
     for t in threads:
         t.join()
     assert len(recorder.started) == 1
+
+
+def test_is_busy_until_processing_ends(tmp_path):
+    deferred = []
+    ctrl = _controller(tmp_path, FakeRecorder(), FakePipeline(), run_async=deferred.append)
+    assert not ctrl.is_busy
+    ctrl.start()
+    ctrl.stop()
+    assert ctrl.is_busy
+    waiter = threading.Thread(target=ctrl.wait_idle, kwargs={"poll_s": 0.01})
+    waiter.start()
+    deferred.pop()()
+    waiter.join(timeout=2)
+    assert not waiter.is_alive() and not ctrl.is_busy
 ````
 
 - [ ] **Step 2: Rodar o teste e confirmar que falha**
@@ -2711,6 +2753,7 @@ from __future__ import annotations
 import logging
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -2773,6 +2816,16 @@ class Controller:
     @property
     def is_recording(self) -> bool:
         return self._session is not None
+
+    @property
+    def is_busy(self) -> bool:
+        """Alguma reunião está esperando o título ou sendo processada."""
+        return bool(self._busy)
+
+    def wait_idle(self, poll_s: float = 0.5) -> None:
+        """Espera terminar todo processamento em andamento (usado ao sair do app)."""
+        while self.is_busy:
+            time.sleep(poll_s)
 
     def toggle(self) -> None:
         if self.is_recording:
@@ -2874,7 +2927,7 @@ class Controller:
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_controller.py -v`
-Expected: PASS — 12 passed.
+Expected: PASS — 13 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -3184,7 +3237,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from meet_notes import library
-from meet_notes.config import default_config_path, load_config
+from meet_notes.config import default_config_path, load_config_or_default
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
@@ -3230,7 +3283,9 @@ def create_server(out_dir: Path) -> MCPServer:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)  # stderr
-    config = load_config(default_config_path())
+    config, error = load_config_or_default(default_config_path())
+    if error:
+        logging.getLogger(__name__).warning("config.toml inválido, usando os padrões: %s", error)
     create_server(config.output_dir).run(transport="stdio")
 
 
@@ -3268,7 +3323,7 @@ Estes módulos dependem de bibliotecas que só existem no Windows (WASAPI, bande
 - Consumes: tudo das Tasks 1–11. Em especial `recorder.DeviceInfo`, `KIND_OTHERS` (Task 8), `Controller` (Task 9), `ClaudeCodeSummarizer` (Task 5), `default_claude_work_dir` (Task 1), `Transcriber` (Task 6), `Pipeline` (Task 7).
 - Produces:
   - `audio_backend_win.WindowsAudioBackend` (implementa `AudioBackend`; "Outros" = loopback do alto-falante padrão, "Você" = microfone padrão; captura a 48 kHz e mistura os canais)
-  - `windows_ui.ToastNotifier` (implementa `Notifier`), `windows_ui.ask_title(timeout_s=60) -> str | None`, `windows_ui.run_tray(config, controller) -> None`
+  - `windows_ui.ToastNotifier` (implementa `Notifier`), `windows_ui.ask_title(timeout_s=60) -> str | None`, `windows_ui.run_tray(config, controller, notifier) -> None`
   - `__main__.main()` (também exposto como o comando `meet-notes`)
 
 - [ ] **Step 1: Escrever o teste de integração** em `tests/test_integration.py`
@@ -3347,11 +3402,18 @@ from collections.abc import Iterator
 
 import numpy as np
 
+# Importar aqui, na thread principal, ANTES de qualquer CoInitializeEx: ao ser importada, a
+# soundcard inicializa o COM e trata S_FALSE ("já inicializado") como erro. Importada dentro
+# de uma thread de gravação (que já chamou CoInitializeEx), ela falharia sempre.
+import soundcard as sc
+
 from meet_notes.recorder import KIND_OTHERS, DeviceInfo
 
 log = logging.getLogger(__name__)
 
 CAPTURE_RATE = 48000
+BUFFER_FRAMES = CAPTURE_RATE // 2  # 0,5 s de folga no buffer do WASAPI
+READ_FRAMES = CAPTURE_RATE // 10  # cada leitura espera 100 ms de áudio (ritmo real)
 COINIT_MULTITHREADED = 0x0
 
 
@@ -3371,12 +3433,13 @@ class SoundcardSource:
     rate = CAPTURE_RATE
 
     def __init__(self, microphone) -> None:
-        self._recorder = microphone.recorder(samplerate=CAPTURE_RATE)
+        self._recorder = microphone.recorder(samplerate=CAPTURE_RATE, blocksize=BUFFER_FRAMES)
         self._recorder.__enter__()
 
     def read(self) -> np.ndarray:
-        # numframes=None: devolve o que houver; em silêncio total, a soundcard devolve zeros.
-        data = self._recorder.record(numframes=None)
+        # Bloco fixo: a leitura espera 100 ms de áudio, sem deixar o buffer transbordar.
+        # Em silêncio total (loopback sem som), a soundcard devolve zeros.
+        data = self._recorder.record(numframes=READ_FRAMES)
         if data.size == 0:
             return np.zeros(0, dtype=np.float32)
         return data.mean(axis=1).astype(np.float32)
@@ -3390,8 +3453,6 @@ class WindowsAudioBackend:
         return _com_initialized()
 
     def default_device(self, kind: str) -> DeviceInfo | None:
-        import soundcard as sc
-
         try:
             device = sc.default_speaker() if kind == KIND_OTHERS else sc.default_microphone()
             return DeviceInfo(id=device.id, name=device.name)
@@ -3400,8 +3461,6 @@ class WindowsAudioBackend:
             return None
 
     def open(self, kind: str, device: DeviceInfo) -> SoundcardSource:
-        import soundcard as sc
-
         # Para "Outros", o "microfone" é o loopback do alto-falante padrão (o que você ouve).
         microphone = sc.get_microphone(device.id, include_loopback=(kind == KIND_OTHERS))
         return SoundcardSource(microphone)
@@ -3415,6 +3474,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import tkinter as tk
 from pathlib import Path
 
@@ -3485,11 +3545,15 @@ def _icon_image(recording: bool) -> Image.Image:
     return image
 
 
-def run_tray(config: Config, controller: Controller) -> None:
+DEFAULT_HOTKEY = "ctrl+alt+r"
+
+
+def run_tray(config: Config, controller: Controller, notifier: ToastNotifier) -> None:
     """Bloqueia até o usuário escolher 'Sair'."""
+    hotkey = _register_hotkey(config.hotkey, controller, notifier)
 
     def toggle_label(_item: pystray.MenuItem) -> str:
-        return "Parar gravação" if controller.is_recording else f"Iniciar gravação ({config.hotkey})"
+        return "Parar gravação" if controller.is_recording else f"Iniciar gravação ({hotkey})"
 
     def pending_label(_item: pystray.MenuItem) -> str:
         return f"Reprocessar reuniões pendentes ({len(controller.pending())})"
@@ -3501,10 +3565,16 @@ def run_tray(config: Config, controller: Controller) -> None:
         os.startfile(config.output_dir)
 
     def quit_app(icon: pystray.Icon) -> None:
-        if controller.is_recording:
-            controller.stop()
-        keyboard.unhook_all()
-        icon.stop()
+        def finish() -> None:
+            if controller.is_recording:
+                controller.stop()
+            if controller.is_busy:  # não interromper um resumo no meio (geraria arquivos duplicados)
+                notifier.info("Fechando…", "O app fecha assim que terminar de processar a reunião.")
+                controller.wait_idle()
+            keyboard.unhook_all()
+            icon.stop()
+
+        threading.Thread(target=finish, daemon=True).start()
 
     icon = pystray.Icon(
         "meet-notes",
@@ -3524,8 +3594,19 @@ def run_tray(config: Config, controller: Controller) -> None:
         icon.update_menu()
 
     controller.on_change = refresh
-    keyboard.add_hotkey(config.hotkey, controller.toggle)
     icon.run()
+
+
+def _register_hotkey(hotkey: str, controller: Controller, notifier: ToastNotifier) -> str:
+    """Registra o atalho; se o do config.toml for inválido, avisa e usa o padrão."""
+    try:
+        keyboard.add_hotkey(hotkey, controller.toggle)
+        return hotkey
+    except Exception:
+        log.exception("Atalho inválido: %r", hotkey)
+        notifier.error("Atalho inválido", f"'{hotkey}' não funcionou; usando {DEFAULT_HOTKEY}.")
+        keyboard.add_hotkey(DEFAULT_HOTKEY, controller.toggle)
+        return DEFAULT_HOTKEY
 ````
 
 - [ ] **Step 4: Implementar** `src/meet_notes/__main__.py`
@@ -3534,11 +3615,23 @@ def run_tray(config: Config, controller: Controller) -> None:
 """Ponto de entrada: `pythonw -m meet_notes` (sem janela de console) ou `meet-notes`."""
 from __future__ import annotations
 
+import ctypes
+import dataclasses
 import logging
+import sys
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from meet_notes.config import default_claude_work_dir, default_config_path, load_config_or_default
+from meet_notes.config import (
+    default_claude_work_dir,
+    default_config_path,
+    default_output_dir,
+    load_config_or_default,
+)
+
+ERROR_ALREADY_EXISTS = 183
+_instance_mutex = None  # mantido vivo enquanto o app roda
 
 
 def setup_logging(log_dir: Path) -> None:
@@ -3550,10 +3643,30 @@ def setup_logging(log_dir: Path) -> None:
     root.setLevel(logging.INFO)
     root.addHandler(handler)
 
+    # Sob pythonw não há console: erros não tratados vão para o log, em vez de sumirem.
+    def log_uncaught(exc_type, exc, tb) -> None:
+        logging.getLogger("meet_notes").critical("Erro não tratado", exc_info=(exc_type, exc, tb))
+
+    sys.excepthook = log_uncaught
+    threading.excepthook = lambda args: log_uncaught(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def already_running() -> bool:
+    """Mutex nomeado do Windows: impede duas instâncias (ex.: inicialização + abertura manual)."""
+    global _instance_mutex
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\meet-notes")
+    return ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+
 
 def main() -> None:
     config, config_error = load_config_or_default(default_config_path())
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:  # ex.: pasta_saida num drive que não existe
+        config_error = f"pasta_saida inacessível ({e})"
+        config = dataclasses.replace(config, output_dir=default_output_dir())
+        config.output_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(config.output_dir / ".logs")
 
     # Imports do Windows só aqui, para os testes rodarem em qualquer SO.
@@ -3566,6 +3679,9 @@ def main() -> None:
     from meet_notes.windows_ui import ToastNotifier, ask_title, run_tray
 
     notifier = ToastNotifier()
+    if already_running():
+        notifier.error("O app já está aberto", "Procure o ícone na bandeja do Windows (perto do relógio).")
+        return
     if config_error:
         logging.getLogger(__name__).error("config.toml inválido: %s", config_error)
         notifier.error(
@@ -3597,7 +3713,7 @@ def main() -> None:
         notifier.info("Reuniões pendentes", f"{len(pending)} reunião(ões) sem resumo. Use o menu da bandeja.")
 
     logging.getLogger(__name__).info("App iniciado; saída em %s", config.output_dir)
-    run_tray(config, controller)
+    run_tray(config, controller, notifier)
 
 
 if __name__ == "__main__":
@@ -3653,6 +3769,7 @@ no tratamento de dados pessoais, e a gravação envolve a voz de outras pessoas.
 
 - Windows 10 ou 11
 - Python 3.12 (python.org, marque "Add python.exe to PATH")
+- Git for Windows (git-scm.com): para baixar o projeto; o Claude Code também usa
 - Placa NVIDIA com driver atualizado (opcional; sem ela, a transcrição roda na CPU, mais devagar)
 - Claude Code instalado e com login feito (precisa de uma assinatura do Claude que inclua o Claude Code)
 - **Fone de ouvido** durante a reunião. Com caixas de som, o microfone capta a voz dos outros
@@ -3664,9 +3781,11 @@ no tratamento de dados pessoais, e a gravação envolve a voz de outras pessoas.
 git clone https://github.com/luiznocencio/meet.git
 cd meet
 py -3.12 -m venv .venv
-.venv\Scripts\activate
-pip install -e ".[gpu]"
+.venv\Scripts\python -m pip install -e ".[gpu]"
 ```
+
+Os comandos chamam o Python do `.venv` direto, sem "ativar" o ambiente (o PowerShell
+costuma bloquear o script de ativação).
 
 ## Claude Code (para os resumos)
 
@@ -3677,7 +3796,10 @@ pip install -e ".[gpu]"
    ```
 
 2. Rode `claude` uma vez no terminal e faça login com a sua conta do Claude.
-3. Confira com `claude --version`.
+3. Confira com `claude --version`. Se aparecer "não é reconhecido", feche e abra o
+   PowerShell de novo; se continuar, acrescente `%USERPROFILE%\.local\bin` ao PATH
+   (Configurações → Sistema → Sobre → Configurações avançadas do sistema → Variáveis de
+   ambiente) e reabra o app.
 
 O app chama `claude -p` sem ferramentas e sem MCP, numa pasta vazia
 (`%LOCALAPPDATA%\meet-notes\claude-cwd`). Os resumos contam no limite de uso da sua
@@ -3689,8 +3811,10 @@ pendente.
 Ele só lê a pasta `Reuniões`; não grava nem apaga nada. Ferramentas: `listar_reunioes`,
 `ler_resumo`, `ler_transcricao` e `buscar`.
 
-**Claude Desktop:** abra `%AppData%\Claude\claude_desktop_config.json` (crie se não existir),
-acrescente o trecho abaixo com o caminho da sua pasta e reinicie o Claude Desktop:
+**Claude Desktop:** no Claude Desktop, abra Configurações → Desenvolvedor → "Editar configuração".
+Isso abre o `claude_desktop_config.json`. Acrescente o trecho abaixo, trocando o caminho pelo
+da sua pasta, salve e reinicie o Claude Desktop. Se o arquivo já tiver uma chave
+`"mcpServers"`, acrescente só o bloco `"reunioes": {...}` dentro dela.
 
 ```json
 {
@@ -3727,12 +3851,26 @@ Os arquivos ficam em `Documentos\Reuniões`:
 - `AAAA-MM-DD HHhMM - <título>.md`: o resumo
 - `AAAA-MM-DD HHhMM - <título> - transcrição.md`: a transcrição completa
 
-Para iniciar com o Windows, crie um atalho para `.venv\Scripts\pythonw.exe -m meet_notes`
-na pasta `shell:startup`.
+Para iniciar com o Windows: aperte `Win+R`, digite `shell:startup` e, na pasta que abrir,
+crie um atalho com o destino abaixo (trocando pelo caminho da sua pasta):
+
+```
+C:\Users\SEU_USUARIO\meet\.venv\Scripts\pythonw.exe -m meet_notes
+```
+
+Se o app já estiver aberto, uma segunda abertura só avisa e fecha. Para sair, use o menu do
+ícone → Sair: se uma reunião estiver sendo processada, o app espera terminar antes de fechar.
 
 ## Configuração
 
-Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste.
+Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste. No PowerShell,
+na pasta do projeto:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:APPDATA\meet-notes"
+Copy-Item config.example.toml "$env:APPDATA\meet-notes\config.toml"
+notepad "$env:APPDATA\meet-notes\config.toml"
+```
 
 - Caminhos do Windows: use barras normais (`"D:/Reuniões"`) ou aspas simples (`'D:\Reuniões'`).
   Com aspas duplas, a barra invertida torna o arquivo inválido; nesse caso o app avisa e usa os
@@ -3751,9 +3889,9 @@ Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste.
 ## Desenvolvimento
 
 ```powershell
-pip install -e ".[gpu,dev]"
-pytest                    # testes rápidos (rodam em qualquer SO)
-pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
+.venv\Scripts\python -m pip install -e ".[gpu,dev]"
+.venv\Scripts\python -m pytest                    # testes rápidos (rodam em qualquer SO)
+.venv\Scripts\python -m pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 ```
 
 ## Checklist de teste manual (no notebook)
@@ -3774,7 +3912,7 @@ pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 - [ ] **Step 7: Rodar a suíte completa e a verificação estática**
 
 Run: `pytest -v`
-Expected: PASS — 95 passed, e `tests/test_integration.py` aparece como skipped/deselected.
+Expected: PASS — 97 passed, e `tests/test_integration.py` aparece como skipped/deselected.
 
 Run: `python -m py_compile src/meet_notes/audio_backend_win.py src/meet_notes/windows_ui.py src/meet_notes/__main__.py`
 Expected: sem saída (os três arquivos compilam).

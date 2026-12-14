@@ -17,6 +17,7 @@ no tratamento de dados pessoais, e a gravação envolve a voz de outras pessoas.
 
 - Windows 10 ou 11
 - Python 3.12 (python.org, marque "Add python.exe to PATH")
+- Git for Windows (git-scm.com): para baixar o projeto; o Claude Code também usa
 - Placa NVIDIA com driver atualizado (opcional; sem ela, a transcrição roda na CPU, mais devagar)
 - Claude Code instalado e com login feito (precisa de uma assinatura do Claude que inclua o Claude Code)
 - **Fone de ouvido** durante a reunião. Com caixas de som, o microfone capta a voz dos outros
@@ -28,9 +29,11 @@ no tratamento de dados pessoais, e a gravação envolve a voz de outras pessoas.
 git clone https://github.com/luiznocencio/meet.git
 cd meet
 py -3.12 -m venv .venv
-.venv\Scripts\activate
-pip install -e ".[gpu]"
+.venv\Scripts\python -m pip install -e ".[gpu]"
 ```
+
+Os comandos chamam o Python do `.venv` direto, sem "ativar" o ambiente (o PowerShell
+costuma bloquear o script de ativação).
 
 ## Claude Code (para os resumos)
 
@@ -41,7 +44,10 @@ pip install -e ".[gpu]"
    ```
 
 2. Rode `claude` uma vez no terminal e faça login com a sua conta do Claude.
-3. Confira com `claude --version`.
+3. Confira com `claude --version`. Se aparecer "não é reconhecido", feche e abra o
+   PowerShell de novo; se continuar, acrescente `%USERPROFILE%\.local\bin` ao PATH
+   (Configurações → Sistema → Sobre → Configurações avançadas do sistema → Variáveis de
+   ambiente) e reabra o app.
 
 O app chama `claude -p` sem ferramentas e sem MCP, numa pasta vazia
 (`%LOCALAPPDATA%\meet-notes\claude-cwd`). Os resumos contam no limite de uso da sua
@@ -53,8 +59,10 @@ pendente.
 Ele só lê a pasta `Reuniões`; não grava nem apaga nada. Ferramentas: `listar_reunioes`,
 `ler_resumo`, `ler_transcricao` e `buscar`.
 
-**Claude Desktop:** abra `%AppData%\Claude\claude_desktop_config.json` (crie se não existir),
-acrescente o trecho abaixo com o caminho da sua pasta e reinicie o Claude Desktop:
+**Claude Desktop:** no Claude Desktop, abra Configurações → Desenvolvedor → "Editar configuração".
+Isso abre o `claude_desktop_config.json`. Acrescente o trecho abaixo, trocando o caminho pelo
+da sua pasta, salve e reinicie o Claude Desktop. Se o arquivo já tiver uma chave
+`"mcpServers"`, acrescente só o bloco `"reunioes": {...}` dentro dela.
 
 ```json
 {
@@ -91,12 +99,26 @@ Os arquivos ficam em `Documentos\Reuniões`:
 - `AAAA-MM-DD HHhMM - <título>.md`: o resumo
 - `AAAA-MM-DD HHhMM - <título> - transcrição.md`: a transcrição completa
 
-Para iniciar com o Windows, crie um atalho para `.venv\Scripts\pythonw.exe -m meet_notes`
-na pasta `shell:startup`.
+Para iniciar com o Windows: aperte `Win+R`, digite `shell:startup` e, na pasta que abrir,
+crie um atalho com o destino abaixo (trocando pelo caminho da sua pasta):
+
+```
+C:\Users\SEU_USUARIO\meet\.venv\Scripts\pythonw.exe -m meet_notes
+```
+
+Se o app já estiver aberto, uma segunda abertura só avisa e fecha. Para sair, use o menu do
+ícone → Sair: se uma reunião estiver sendo processada, o app espera terminar antes de fechar.
 
 ## Configuração
 
-Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste.
+Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste. No PowerShell,
+na pasta do projeto:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:APPDATA\meet-notes"
+Copy-Item config.example.toml "$env:APPDATA\meet-notes\config.toml"
+notepad "$env:APPDATA\meet-notes\config.toml"
+```
 
 - Caminhos do Windows: use barras normais (`"D:/Reuniões"`) ou aspas simples (`'D:\Reuniões'`).
   Com aspas duplas, a barra invertida torna o arquivo inválido; nesse caso o app avisa e usa os
@@ -115,9 +137,9 @@ Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste.
 ## Desenvolvimento
 
 ```powershell
-pip install -e ".[gpu,dev]"
-pytest                    # testes rápidos (rodam em qualquer SO)
-pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
+.venv\Scripts\python -m pip install -e ".[gpu,dev]"
+.venv\Scripts\python -m pytest                    # testes rápidos (rodam em qualquer SO)
+.venv\Scripts\python -m pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 ```
 
 ## Checklist de teste manual (no notebook)

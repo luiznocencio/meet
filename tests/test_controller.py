@@ -209,3 +209,17 @@ def test_concurrent_start_creates_one_session(tmp_path):
     for t in threads:
         t.join()
     assert len(recorder.started) == 1
+
+
+def test_is_busy_until_processing_ends(tmp_path):
+    deferred = []
+    ctrl = _controller(tmp_path, FakeRecorder(), FakePipeline(), run_async=deferred.append)
+    assert not ctrl.is_busy
+    ctrl.start()
+    ctrl.stop()
+    assert ctrl.is_busy
+    waiter = threading.Thread(target=ctrl.wait_idle, kwargs={"poll_s": 0.01})
+    waiter.start()
+    deferred.pop()()
+    waiter.join(timeout=2)
+    assert not waiter.is_alive() and not ctrl.is_busy

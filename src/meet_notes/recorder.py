@@ -211,23 +211,21 @@ class Recorder:
         ready = {kind: threading.Event() for kind in TRACK_FILES}
 
         def run(kind: str) -> None:
-            with self._backend.thread_context():
-                track = TrackRecorder(kind, session_dir / TRACK_FILES[kind], self._backend, self._clock, t0)
-                opened[kind] = track.open()
-                ready[kind].set()
-                if not opened[kind]:
-                    return
-                try:
-                    while not stop.is_set():
-                        track.step()
-                        time.sleep(self._idle_sleep_s)
-                except Exception:
-                    log.exception("A trilha %s parou de gravar por um erro", kind)
-                finally:
+            try:
+                with self._backend.thread_context():
+                    track = TrackRecorder(kind, session_dir / TRACK_FILES[kind], self._backend, self._clock, t0)
                     try:
-                        track.close()
+                        opened[kind] = track.open()
                     except Exception:
-                        log.exception("Erro ao fechar a trilha %s", kind)
+                        log.exception("Não foi possível abrir a trilha %s", kind)
+                        opened[kind] = False
+                    ready[kind].set()
+                    if opened[kind]:
+                        self._record(kind, track, stop)
+            except Exception:  # ex.: falha ao inicializar o COM da thread
+                log.exception("Erro na thread da trilha %s", kind)
+            finally:
+                ready[kind].set()  # start() nunca fica esperando à toa
 
         threads = [threading.Thread(target=run, args=(k,), name=f"rec-{k}", daemon=True) for k in TRACK_FILES]
         for t in threads:
@@ -242,6 +240,19 @@ class Recorder:
             self.stop()
             raise NoAudioDeviceError("Nenhum dispositivo de áudio disponível (som do PC nem microfone).")
         return started
+
+    def _record(self, kind: str, track: TrackRecorder, stop: threading.Event) -> None:
+        try:
+            while not stop.is_set():
+                track.step()
+                time.sleep(self._idle_sleep_s)
+        except Exception:
+            log.exception("A trilha %s parou de gravar por um erro", kind)
+        finally:
+            try:
+                track.close()
+            except Exception:
+                log.exception("Erro ao fechar a trilha %s", kind)
 
     def stop(self) -> None:
         self._stop.set()

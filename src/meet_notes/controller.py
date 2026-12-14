@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import shutil
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -66,6 +67,16 @@ class Controller:
     @property
     def is_recording(self) -> bool:
         return self._session is not None
+
+    @property
+    def is_busy(self) -> bool:
+        """Alguma reunião está esperando o título ou sendo processada."""
+        return bool(self._busy)
+
+    def wait_idle(self, poll_s: float = 0.5) -> None:
+        """Espera terminar todo processamento em andamento (usado ao sair do app)."""
+        while self.is_busy:
+            time.sleep(poll_s)
 
     def toggle(self) -> None:
         if self.is_recording:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import tkinter as tk
 from pathlib import Path
 
@@ -73,11 +74,15 @@ def _icon_image(recording: bool) -> Image.Image:
     return image
 
 
-def run_tray(config: Config, controller: Controller) -> None:
+DEFAULT_HOTKEY = "ctrl+alt+r"
+
+
+def run_tray(config: Config, controller: Controller, notifier: ToastNotifier) -> None:
     """Bloqueia até o usuário escolher 'Sair'."""
+    hotkey = _register_hotkey(config.hotkey, controller, notifier)
 
     def toggle_label(_item: pystray.MenuItem) -> str:
-        return "Parar gravação" if controller.is_recording else f"Iniciar gravação ({config.hotkey})"
+        return "Parar gravação" if controller.is_recording else f"Iniciar gravação ({hotkey})"
 
     def pending_label(_item: pystray.MenuItem) -> str:
         return f"Reprocessar reuniões pendentes ({len(controller.pending())})"
@@ -89,10 +94,16 @@ def run_tray(config: Config, controller: Controller) -> None:
         os.startfile(config.output_dir)
 
     def quit_app(icon: pystray.Icon) -> None:
-        if controller.is_recording:
-            controller.stop()
-        keyboard.unhook_all()
-        icon.stop()
+        def finish() -> None:
+            if controller.is_recording:
+                controller.stop()
+            if controller.is_busy:  # não interromper um resumo no meio (geraria arquivos duplicados)
+                notifier.info("Fechando…", "O app fecha assim que terminar de processar a reunião.")
+                controller.wait_idle()
+            keyboard.unhook_all()
+            icon.stop()
+
+        threading.Thread(target=finish, daemon=True).start()
 
     icon = pystray.Icon(
         "meet-notes",
@@ -112,5 +123,16 @@ def run_tray(config: Config, controller: Controller) -> None:
         icon.update_menu()
 
     controller.on_change = refresh
-    keyboard.add_hotkey(config.hotkey, controller.toggle)
     icon.run()
+
+
+def _register_hotkey(hotkey: str, controller: Controller, notifier: ToastNotifier) -> str:
+    """Registra o atalho; se o do config.toml for inválido, avisa e usa o padrão."""
+    try:
+        keyboard.add_hotkey(hotkey, controller.toggle)
+        return hotkey
+    except Exception:
+        log.exception("Atalho inválido: %r", hotkey)
+        notifier.error("Atalho inválido", f"'{hotkey}' não funcionou; usando {DEFAULT_HOTKEY}.")
+        keyboard.add_hotkey(DEFAULT_HOTKEY, controller.toggle)
+        return DEFAULT_HOTKEY

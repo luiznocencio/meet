@@ -14,7 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from meet_notes import library
-from meet_notes.config import default_config_path, load_config
+from meet_notes.config import default_config_path, load_config_or_default
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
@@ -60,7 +60,9 @@ def create_server(out_dir: Path) -> MCPServer:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)  # stderr
-    config = load_config(default_config_path())
+    config, error = load_config_or_default(default_config_path())
+    if error:
+        logging.getLogger(__name__).warning("config.toml inválido, usando os padrões: %s", error)
     create_server(config.output_dir).run(transport="stdio")
 
 

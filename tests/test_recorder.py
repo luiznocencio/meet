@@ -225,3 +225,19 @@ def test_track_error_is_logged_and_file_closed(tmp_path, caplog, monkeypatch):
         rec.stop()
     assert "parou de gravar" in caplog.text
     assert _frames(tmp_path / ME_WAV) == 0
+
+
+def test_track_that_crashes_while_opening_is_logged_without_waiting(tmp_path, caplog):
+    class BrokenSpeaker(FakeBackend):
+        def default_device(self, kind):
+            if kind == KIND_OTHERS:
+                raise RuntimeError("Error 0x100000001")
+            return super().default_device(kind)
+
+    rec = Recorder(BrokenSpeaker(), idle_sleep_s=0.01)  # open_timeout_s padrão: 10 s
+    started_at = time.monotonic()
+    with caplog.at_level("ERROR"):
+        assert rec.start(tmp_path) == [KIND_ME]
+    assert time.monotonic() - started_at < 2
+    assert "abrir a trilha outros" in caplog.text
+    rec.stop()

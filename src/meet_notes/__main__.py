@@ -1,11 +1,23 @@
 """Ponto de entrada: `pythonw -m meet_notes` (sem janela de console) ou `meet-notes`."""
 from __future__ import annotations
 
+import ctypes
+import dataclasses
 import logging
+import sys
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from meet_notes.config import default_claude_work_dir, default_config_path, load_config_or_default
+from meet_notes.config import (
+    default_claude_work_dir,
+    default_config_path,
+    default_output_dir,
+    load_config_or_default,
+)
+
+ERROR_ALREADY_EXISTS = 183
+_instance_mutex = None  # mantido vivo enquanto o app roda
 
 
 def setup_logging(log_dir: Path) -> None:
@@ -17,10 +29,30 @@ def setup_logging(log_dir: Path) -> None:
     root.setLevel(logging.INFO)
     root.addHandler(handler)
 
+    # Sob pythonw não há console: erros não tratados vão para o log, em vez de sumirem.
+    def log_uncaught(exc_type, exc, tb) -> None:
+        logging.getLogger("meet_notes").critical("Erro não tratado", exc_info=(exc_type, exc, tb))
+
+    sys.excepthook = log_uncaught
+    threading.excepthook = lambda args: log_uncaught(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def already_running() -> bool:
+    """Mutex nomeado do Windows: impede duas instâncias (ex.: inicialização + abertura manual)."""
+    global _instance_mutex
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\meet-notes")
+    return ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+
 
 def main() -> None:
     config, config_error = load_config_or_default(default_config_path())
-    config.output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        config.output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:  # ex.: pasta_saida num drive que não existe
+        config_error = f"pasta_saida inacessível ({e})"
+        config = dataclasses.replace(config, output_dir=default_output_dir())
+        config.output_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(config.output_dir / ".logs")
 
     # Imports do Windows só aqui, para os testes rodarem em qualquer SO.
@@ -33,6 +65,9 @@ def main() -> None:
     from meet_notes.windows_ui import ToastNotifier, ask_title, run_tray
 
     notifier = ToastNotifier()
+    if already_running():
+        notifier.error("O app já está aberto", "Procure o ícone na bandeja do Windows (perto do relógio).")
+        return
     if config_error:
         logging.getLogger(__name__).error("config.toml inválido: %s", config_error)
         notifier.error(
@@ -64,7 +99,7 @@ def main() -> None:
         notifier.info("Reuniões pendentes", f"{len(pending)} reunião(ões) sem resumo. Use o menu da bandeja.")
 
     logging.getLogger(__name__).info("App iniciado; saída em %s", config.output_dir)
-    run_tray(config, controller)
+    run_tray(config, controller, notifier)
 
 
 if __name__ == "__main__":
