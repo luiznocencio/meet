@@ -84,7 +84,7 @@ def read_transcript(out_dir: Path, meeting_id: str) -> str:
 def search(out_dir: Path, term: str, limit: int = 50) -> list[dict[str, str]]:
     """Falas das transcrições que contêm o termo (sem diferenciar maiúsculas e acentos)."""
     needle = normalize(term)
-    if not needle:
+    if not needle or limit <= 0:
         return []
     hits: list[dict[str, str]] = []
     for meeting_id, files in sorted(_index(out_dir).items(), reverse=True):

@@ -1,4 +1,5 @@
 import contextlib
+import threading
 import time
 import wave
 
@@ -146,3 +147,81 @@ def test_recorder_without_any_device(tmp_path):
     with pytest.raises(NoAudioDeviceError):
         rec.start(tmp_path)
     assert not rec.is_recording
+
+
+def _rec_threads():
+    return [t for t in threading.enumerate() if t.name.startswith("rec-") and t.is_alive()]
+
+
+class BlockingBackend(FakeBackend):
+    """A primeira leitura de cada trilha fica presa até `release` (imita um driver travado)."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+
+    def open(self, kind, device):
+        source = super().open(kind, device)
+        release, read = self.release, source.read
+        source.read = lambda: (release.wait(5), read())[1]
+        return source
+
+
+def test_slow_thread_from_previous_session_never_resumes(tmp_path):
+    backend = BlockingBackend()
+    rec = Recorder(backend, idle_sleep_s=0.01, stop_timeout_s=0.05)
+    (tmp_path / "s1").mkdir()
+    (tmp_path / "s2").mkdir()
+    rec.start(tmp_path / "s1")
+    rec.stop()  # as threads da sessão 1 continuam presas na leitura
+    old = _rec_threads()
+    assert len(old) == 2
+    rec.start(tmp_path / "s2")
+    backend.release.set()
+    for t in old:
+        t.join(timeout=2)
+    assert not any(t.is_alive() for t in old)
+    rec.stop()
+
+
+def test_track_opened_after_timeout_is_still_stopped(tmp_path):
+    class SlowOthers(FakeBackend):
+        def open(self, kind, device):
+            source = super().open(kind, device)
+            if kind == KIND_OTHERS:
+                time.sleep(0.3)
+                close = source.close
+                source.close = lambda: (time.sleep(0.3), close())  # stop() precisa esperar por ela
+            return source
+
+    rec = Recorder(SlowOthers(), idle_sleep_s=0.01, open_timeout_s=0.05)
+    assert rec.start(tmp_path) == [KIND_ME]
+    time.sleep(0.4)  # agora a trilha "outros" também abriu
+    rec.stop()
+    assert _rec_threads() == []
+
+
+def test_writer_close_releases_file_even_on_error(tmp_path):
+    w = TrackWriter(tmp_path / "a.wav")
+
+    def disk_full(seconds):
+        raise OSError("disco cheio")
+
+    w.pad_to = disk_full
+    with pytest.raises(OSError):
+        w.close(1.0)
+    assert w._wav._file is None  # o arquivo foi fechado
+
+
+def test_track_error_is_logged_and_file_closed(tmp_path, caplog, monkeypatch):
+    def broken_feed(self, samples, rate, elapsed_end):
+        raise ValueError("falha no soxr")
+
+    monkeypatch.setattr(TrackWriter, "feed", broken_feed)
+    rec = Recorder(FakeBackend(devices={KIND_ME: DeviceInfo("mic1", "Mic")}), idle_sleep_s=0.01)
+    with caplog.at_level("ERROR"):
+        rec.start(tmp_path)
+        time.sleep(0.1)
+        rec.stop()
+    assert "parou de gravar" in caplog.text
+    assert _frames(tmp_path / ME_WAV) == 0

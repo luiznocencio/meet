@@ -67,6 +67,15 @@ def test_write_transcript_without_title_or_speech(tmp_path):
     assert "_Nenhuma fala detectada._" in path.read_text(encoding="utf-8")
 
 
+def test_summary_pairs_with_its_own_transcript(tmp_path):
+    # Um teste sem fala já ocupou "Kickoff - transcrição.md" (sem resumo) no mesmo minuto.
+    write_transcript(tmp_path, META, "Kickoff", [])
+    transcript = write_transcript(tmp_path, META, "Kickoff", [])
+    assert transcript.name == "2026-12-14 14h00 - Kickoff - transcrição (2).md"
+    summary = write_summary(tmp_path, META, "Kickoff", "x", transcript)
+    assert summary.name == "2026-12-14 14h00 - Kickoff (2).md"
+
+
 def test_write_summary_links_transcript(tmp_path):
     transcript = tmp_path / "2026-12-14 14h00 - Kickoff - transcrição.md"
     path = write_summary(tmp_path, META, "Kickoff", "## Resumo geral\nTexto.", transcript)

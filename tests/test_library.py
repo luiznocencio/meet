@@ -64,3 +64,4 @@ def test_search_ignores_case_and_accents(out_dir):
         {"reuniao_id": "2026-12-14 14h00 - Orçamento (2)", "fala": "[00:02] Outros: Outro ORCAMENTO aqui."}
     ]
     assert search(out_dir, "  ") == []
+    assert search(out_dir, "orcamento", limit=0) == []

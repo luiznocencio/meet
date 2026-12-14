@@ -59,6 +59,7 @@ class Controller:
         self._session: Path | None = None
         self._partial = False
         self._busy: set[Path] = set()
+        self._state_lock = threading.RLock()  # atalho e menu da bandeja chamam de threads diferentes
         self._process_lock = threading.Lock()
         self.on_change: Callable[[], None] = lambda: None
 
@@ -73,52 +74,68 @@ class Controller:
             self.start()
 
     def start(self) -> None:
-        if self.is_recording:
-            return
-        now = self._now()
-        session = new_session_dir(self._config.output_dir, now)
-        SessionMeta(started_at=now).save(session / META_FILE)
-        try:
-            tracks = self._recorder.start(session)
-        except NoAudioDeviceError as e:
-            shutil.rmtree(session)
-            self._notifier.error("Não foi possível gravar", str(e))
-            return
-        self._session = session
-        self._partial = len(tracks) < 2
-        if self._partial:
-            self._notifier.error("Gravação parcial", f"Só foi possível gravar: {', '.join(tracks)}.")
-        else:
-            self._notifier.info("Gravando…", "Aperte o atalho de novo para parar.")
+        with self._state_lock:
+            if self.is_recording:
+                return
+            now = self._now()
+            session = new_session_dir(self._config.output_dir, now)
+            SessionMeta(started_at=now).save(session / META_FILE)
+            self._session = session  # já antes de abrir os dispositivos: não aparece como pendente
+            try:
+                tracks = self._recorder.start(session)
+            except NoAudioDeviceError as e:
+                self._session = None
+                shutil.rmtree(session, ignore_errors=True)
+                self._notifier.error("Não foi possível gravar", str(e))
+                return
+            self._partial = len(tracks) < 2
+            if self._partial:
+                self._notifier.error("Gravação parcial", f"Só foi possível gravar: {', '.join(tracks)}.")
+            else:
+                self._notifier.info("Gravando…", "Aperte o atalho de novo para parar.")
         self.on_change()
 
     def stop(self) -> None:
-        if not self.is_recording:
-            return
-        session, self._session = self._session, None
-        self._recorder.stop()
-        meta = SessionMeta.load(session / META_FILE)
-        meta.ended_at = self._now()
-        meta.partial = self._partial
-        meta.save(session / META_FILE)
+        with self._state_lock:
+            if not self.is_recording:
+                return
+            session = self._session
+            self._busy.add(session)  # até o fim do processamento, não é "pendente"
+            self._session = None
+            self._recorder.stop()
+            try:
+                meta = SessionMeta.load(session / META_FILE)
+                meta.ended_at = self._now()
+                meta.partial = self._partial
+                meta.save(session / META_FILE)
+            except Exception:  # o pipeline deduz o fim pelos arquivos de áudio
+                log.exception("Falha ao registrar o fim da sessão %s", session.name)
         self.on_change()
         self._run_async(lambda: self._finish(session))
 
     def _finish(self, session: Path) -> None:
-        title = (self._ask_title() or "").strip()
-        if title:
-            meta = SessionMeta.load(session / META_FILE)
-            meta.title = title
-            meta.save(session / META_FILE)
+        try:
+            title = (self._ask_title() or "").strip()
+            if title:
+                meta = SessionMeta.load(session / META_FILE)
+                meta.title = title
+                meta.save(session / META_FILE)
+        except Exception:  # segue sem título: o Claude sugere um
+            log.exception("Falha ao registrar o título de %s", session.name)
         self._notifier.info("Processando…", "Transcrevendo e resumindo a reunião.")
-        self._process(session)
+        self._process(session)  # tira a sessão de _busy ao terminar
 
     def pending(self) -> list[Path]:
-        return [p for p in pending_sessions(self._config.output_dir, exclude=self._session) if p not in self._busy]
+        with self._state_lock:
+            return [
+                p for p in pending_sessions(self._config.output_dir, exclude=self._session) if p not in self._busy
+            ]
 
     def process_pending(self) -> None:
-        for session in self.pending():
-            self._busy.add(session)
+        with self._state_lock:
+            sessions = self.pending()
+            self._busy.update(sessions)
+        for session in sessions:
             self._run_async(lambda s=session: self._process(s))
 
     def _process(self, session: Path) -> None:

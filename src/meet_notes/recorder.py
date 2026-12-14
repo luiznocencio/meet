@@ -98,9 +98,11 @@ class TrackWriter:
         self._write(self._resampler.resample_chunk(samples) if self._resampler else samples)
 
     def close(self, end_seconds: float) -> None:
-        self._flush_resampler()
-        self.pad_to(end_seconds)
-        self._wav.close()
+        try:
+            self._flush_resampler()
+            self.pad_to(end_seconds)
+        finally:
+            self._wav.close()  # fecha o arquivo mesmo com erro (ex.: disco cheio)
 
 
 class TrackRecorder:
@@ -186,11 +188,13 @@ class Recorder:
         clock: Callable[[], float] = time.monotonic,
         idle_sleep_s: float = 0.02,
         open_timeout_s: float = 10.0,
+        stop_timeout_s: float = 10.0,
     ) -> None:
         self._backend = backend
         self._clock = clock
         self._idle_sleep_s = idle_sleep_s
         self._open_timeout_s = open_timeout_s
+        self._stop_timeout_s = stop_timeout_s
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -200,7 +204,8 @@ class Recorder:
 
     def start(self, session_dir: Path) -> list[str]:
         """Começa a gravar. Devolve as trilhas abertas; erro se nenhuma abriu."""
-        self._stop.clear()
+        # Um Event novo por sessão: uma thread antiga que demorou a parar nunca volta a gravar.
+        stop = self._stop = threading.Event()
         t0 = self._clock()
         opened: dict[str, bool] = {}
         ready = {kind: threading.Event() for kind in TRACK_FILES}
@@ -213,11 +218,16 @@ class Recorder:
                 if not opened[kind]:
                     return
                 try:
-                    while not self._stop.is_set():
+                    while not stop.is_set():
                         track.step()
                         time.sleep(self._idle_sleep_s)
+                except Exception:
+                    log.exception("A trilha %s parou de gravar por um erro", kind)
                 finally:
-                    track.close()
+                    try:
+                        track.close()
+                    except Exception:
+                        log.exception("Erro ao fechar a trilha %s", kind)
 
         threads = [threading.Thread(target=run, args=(k,), name=f"rec-{k}", daemon=True) for k in TRACK_FILES]
         for t in threads:
@@ -226,13 +236,17 @@ class Recorder:
             event.wait(self._open_timeout_s)
 
         started = [k for k in TRACK_FILES if opened.get(k)]
-        self._threads = [t for t, k in zip(threads, TRACK_FILES) if opened.get(k)]
+        # Guarda todas: uma trilha que abriu depois do tempo limite também é parada e esperada.
+        self._threads = threads
         if not started:
+            self.stop()
             raise NoAudioDeviceError("Nenhum dispositivo de áudio disponível (som do PC nem microfone).")
         return started
 
     def stop(self) -> None:
         self._stop.set()
         for t in self._threads:
-            t.join(timeout=10)
+            t.join(timeout=self._stop_timeout_s)
+            if t.is_alive():
+                log.warning("A thread %s não terminou a tempo", t.name)
         self._threads = []

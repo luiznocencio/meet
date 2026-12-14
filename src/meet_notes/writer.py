@@ -59,11 +59,19 @@ def write_transcript(
     return path
 
 
+def summary_name_for(transcript_name: str) -> str:
+    """Mesmo nome-base e mesmo ' (n)' da transcrição: 'X - transcrição (2).md' -> 'X (2).md'.
+
+    Assim o par resumo/transcrição nunca se mistura com o de outra reunião do mesmo minuto.
+    """
+    return re.sub(r" - transcrição( \(\d+\))?\.md$", r"\1.md", transcript_name)
+
+
 def write_summary(
     out_dir: Path, meta: SessionMeta, title: str, sections_markdown: str, transcript_path: Path
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = unique_path(out_dir / f"{base_name(meta.started_at, title)}.md")
+    path = unique_path(out_dir / summary_name_for(transcript_path.name))
     link = f"[{transcript_path.name}]({quote(transcript_path.name)})"
     path.write_text(
         f"{render_header('Reunião', title, meta)}\n\n{sections_markdown.strip()}\n\n"

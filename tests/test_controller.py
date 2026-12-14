@@ -1,3 +1,5 @@
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -146,3 +148,64 @@ def test_pending_excludes_current_recording_and_processes_others(make, tmp_path)
     assert ctrl.pending() == [old]
     ctrl.process_pending()
     assert ctrl._pipeline.processed == [old]
+
+
+def _controller(tmp_path, recorder, pipeline, ask_title=lambda: None, run_async=lambda fn: fn()):
+    return Controller(
+        Config(output_dir=tmp_path), recorder, pipeline, FakeNotifier(),
+        ask_title=ask_title, now=Clock(), run_async=run_async,
+    )
+
+
+def test_just_stopped_session_is_not_pending_while_title_dialog_is_open(tmp_path):
+    deferred = []
+    recorder, pipeline = FakeRecorder(), FakePipeline()
+    ctrl = _controller(tmp_path, recorder, pipeline, run_async=deferred.append)
+    ctrl.start()
+    ctrl.stop()
+    assert ctrl.pending() == []  # diálogo de título ainda aberto
+    deferred.pop()()  # o usuário responde; processa
+    assert pipeline.processed == recorder.started
+    # O FakePipeline não apaga a sessão: depois de processada, ela deixa de estar "ocupada".
+    assert ctrl.pending() == recorder.started
+
+
+def test_new_session_is_not_pending_while_devices_open(tmp_path):
+    seen = []
+
+    class SlowRecorder(FakeRecorder):
+        def start(self, session_dir):
+            seen.append(ctrl.pending())
+            return super().start(session_dir)
+
+    ctrl = _controller(tmp_path, SlowRecorder(), FakePipeline())
+    ctrl.start()
+    assert seen == [[]]
+
+
+def test_title_dialog_failure_still_processes(tmp_path):
+    def broken_dialog():
+        raise RuntimeError("tkinter indisponível")
+
+    recorder, pipeline = FakeRecorder(), FakePipeline()
+    ctrl = _controller(tmp_path, recorder, pipeline, ask_title=broken_dialog)
+    ctrl.start()
+    ctrl.stop()
+    assert pipeline.processed == recorder.started
+    assert ctrl.pending() == recorder.started  # não ficou presa como "ocupada"
+
+
+def test_concurrent_start_creates_one_session(tmp_path):
+    class SlowRecorder(FakeRecorder):
+        def start(self, session_dir):
+            time.sleep(0.1)
+            return super().start(session_dir)
+
+    recorder = SlowRecorder()
+    ctrl = _controller(tmp_path, recorder, FakePipeline())
+    threads = [threading.Thread(target=ctrl.start) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(recorder.started) == 1

@@ -598,7 +598,7 @@ git commit -m "feat: junção das trilhas Você/Outros com remoção de eco"
   - `writer.unique_path(path: Path) -> Path`
   - `writer.render_header(kind: str, title: str, meta: SessionMeta) -> str`
   - `writer.write_transcript(out_dir: Path, meta: SessionMeta, title: str | None, utterances: list[Utterance]) -> Path`
-  - `writer.write_summary(out_dir: Path, meta: SessionMeta, title: str, sections_markdown: str, transcript_path: Path) -> Path`
+  - `writer.write_summary(out_dir: Path, meta: SessionMeta, title: str, sections_markdown: str, transcript_path: Path) -> Path` (nome = o da transcrição sem " - transcrição", mantendo o " (n)": `writer.summary_name_for(transcript_name: str) -> str`)
 
 - [ ] **Step 1: Escrever o teste que falha** em `tests/test_writer.py`
 
@@ -670,6 +670,15 @@ def test_write_transcript_without_title_or_speech(tmp_path):
     path = write_transcript(tmp_path, META, None, [])
     assert path.name == "2026-12-14 14h00 - Reunião - transcrição.md"
     assert "_Nenhuma fala detectada._" in path.read_text(encoding="utf-8")
+
+
+def test_summary_pairs_with_its_own_transcript(tmp_path):
+    # Um teste sem fala já ocupou "Kickoff - transcrição.md" (sem resumo) no mesmo minuto.
+    write_transcript(tmp_path, META, "Kickoff", [])
+    transcript = write_transcript(tmp_path, META, "Kickoff", [])
+    assert transcript.name == "2026-12-14 14h00 - Kickoff - transcrição (2).md"
+    summary = write_summary(tmp_path, META, "Kickoff", "x", transcript)
+    assert summary.name == "2026-12-14 14h00 - Kickoff (2).md"
 
 
 def test_write_summary_links_transcript(tmp_path):
@@ -753,11 +762,19 @@ def write_transcript(
     return path
 
 
+def summary_name_for(transcript_name: str) -> str:
+    """Mesmo nome-base e mesmo ' (n)' da transcrição: 'X - transcrição (2).md' -> 'X (2).md'.
+
+    Assim o par resumo/transcrição nunca se mistura com o de outra reunião do mesmo minuto.
+    """
+    return re.sub(r" - transcrição( \(\d+\))?\.md$", r"\1.md", transcript_name)
+
+
 def write_summary(
     out_dir: Path, meta: SessionMeta, title: str, sections_markdown: str, transcript_path: Path
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = unique_path(out_dir / f"{base_name(meta.started_at, title)}.md")
+    path = unique_path(out_dir / summary_name_for(transcript_path.name))
     link = f"[{transcript_path.name}]({quote(transcript_path.name)})"
     path.write_text(
         f"{render_header('Reunião', title, meta)}\n\n{sections_markdown.strip()}\n\n"
@@ -770,7 +787,7 @@ def write_summary(
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_writer.py -v`
-Expected: PASS — 10 passed.
+Expected: PASS — 11 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -1948,6 +1965,7 @@ git commit -m "feat: pipeline transcrever, resumir, gravar e limpar"
 
 ````python
 import contextlib
+import threading
 import time
 import wave
 
@@ -2095,6 +2113,84 @@ def test_recorder_without_any_device(tmp_path):
     with pytest.raises(NoAudioDeviceError):
         rec.start(tmp_path)
     assert not rec.is_recording
+
+
+def _rec_threads():
+    return [t for t in threading.enumerate() if t.name.startswith("rec-") and t.is_alive()]
+
+
+class BlockingBackend(FakeBackend):
+    """A primeira leitura de cada trilha fica presa até `release` (imita um driver travado)."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+
+    def open(self, kind, device):
+        source = super().open(kind, device)
+        release, read = self.release, source.read
+        source.read = lambda: (release.wait(5), read())[1]
+        return source
+
+
+def test_slow_thread_from_previous_session_never_resumes(tmp_path):
+    backend = BlockingBackend()
+    rec = Recorder(backend, idle_sleep_s=0.01, stop_timeout_s=0.05)
+    (tmp_path / "s1").mkdir()
+    (tmp_path / "s2").mkdir()
+    rec.start(tmp_path / "s1")
+    rec.stop()  # as threads da sessão 1 continuam presas na leitura
+    old = _rec_threads()
+    assert len(old) == 2
+    rec.start(tmp_path / "s2")
+    backend.release.set()
+    for t in old:
+        t.join(timeout=2)
+    assert not any(t.is_alive() for t in old)
+    rec.stop()
+
+
+def test_track_opened_after_timeout_is_still_stopped(tmp_path):
+    class SlowOthers(FakeBackend):
+        def open(self, kind, device):
+            source = super().open(kind, device)
+            if kind == KIND_OTHERS:
+                time.sleep(0.3)
+                close = source.close
+                source.close = lambda: (time.sleep(0.3), close())  # stop() precisa esperar por ela
+            return source
+
+    rec = Recorder(SlowOthers(), idle_sleep_s=0.01, open_timeout_s=0.05)
+    assert rec.start(tmp_path) == [KIND_ME]
+    time.sleep(0.4)  # agora a trilha "outros" também abriu
+    rec.stop()
+    assert _rec_threads() == []
+
+
+def test_writer_close_releases_file_even_on_error(tmp_path):
+    w = TrackWriter(tmp_path / "a.wav")
+
+    def disk_full(seconds):
+        raise OSError("disco cheio")
+
+    w.pad_to = disk_full
+    with pytest.raises(OSError):
+        w.close(1.0)
+    assert w._wav._file is None  # o arquivo foi fechado
+
+
+def test_track_error_is_logged_and_file_closed(tmp_path, caplog, monkeypatch):
+    def broken_feed(self, samples, rate, elapsed_end):
+        raise ValueError("falha no soxr")
+
+    monkeypatch.setattr(TrackWriter, "feed", broken_feed)
+    rec = Recorder(FakeBackend(devices={KIND_ME: DeviceInfo("mic1", "Mic")}), idle_sleep_s=0.01)
+    with caplog.at_level("ERROR"):
+        rec.start(tmp_path)
+        time.sleep(0.1)
+        rec.stop()
+    assert "parou de gravar" in caplog.text
+    assert _frames(tmp_path / ME_WAV) == 0
 ````
 
 - [ ] **Step 2: Rodar o teste e confirmar que falha**
@@ -2205,9 +2301,11 @@ class TrackWriter:
         self._write(self._resampler.resample_chunk(samples) if self._resampler else samples)
 
     def close(self, end_seconds: float) -> None:
-        self._flush_resampler()
-        self.pad_to(end_seconds)
-        self._wav.close()
+        try:
+            self._flush_resampler()
+            self.pad_to(end_seconds)
+        finally:
+            self._wav.close()  # fecha o arquivo mesmo com erro (ex.: disco cheio)
 
 
 class TrackRecorder:
@@ -2293,11 +2391,13 @@ class Recorder:
         clock: Callable[[], float] = time.monotonic,
         idle_sleep_s: float = 0.02,
         open_timeout_s: float = 10.0,
+        stop_timeout_s: float = 10.0,
     ) -> None:
         self._backend = backend
         self._clock = clock
         self._idle_sleep_s = idle_sleep_s
         self._open_timeout_s = open_timeout_s
+        self._stop_timeout_s = stop_timeout_s
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -2307,7 +2407,8 @@ class Recorder:
 
     def start(self, session_dir: Path) -> list[str]:
         """Começa a gravar. Devolve as trilhas abertas; erro se nenhuma abriu."""
-        self._stop.clear()
+        # Um Event novo por sessão: uma thread antiga que demorou a parar nunca volta a gravar.
+        stop = self._stop = threading.Event()
         t0 = self._clock()
         opened: dict[str, bool] = {}
         ready = {kind: threading.Event() for kind in TRACK_FILES}
@@ -2320,11 +2421,16 @@ class Recorder:
                 if not opened[kind]:
                     return
                 try:
-                    while not self._stop.is_set():
+                    while not stop.is_set():
                         track.step()
                         time.sleep(self._idle_sleep_s)
+                except Exception:
+                    log.exception("A trilha %s parou de gravar por um erro", kind)
                 finally:
-                    track.close()
+                    try:
+                        track.close()
+                    except Exception:
+                        log.exception("Erro ao fechar a trilha %s", kind)
 
         threads = [threading.Thread(target=run, args=(k,), name=f"rec-{k}", daemon=True) for k in TRACK_FILES]
         for t in threads:
@@ -2333,22 +2439,26 @@ class Recorder:
             event.wait(self._open_timeout_s)
 
         started = [k for k in TRACK_FILES if opened.get(k)]
-        self._threads = [t for t, k in zip(threads, TRACK_FILES) if opened.get(k)]
+        # Guarda todas: uma trilha que abriu depois do tempo limite também é parada e esperada.
+        self._threads = threads
         if not started:
+            self.stop()
             raise NoAudioDeviceError("Nenhum dispositivo de áudio disponível (som do PC nem microfone).")
         return started
 
     def stop(self) -> None:
         self._stop.set()
         for t in self._threads:
-            t.join(timeout=10)
+            t.join(timeout=self._stop_timeout_s)
+            if t.is_alive():
+                log.warning("A thread %s não terminou a tempo", t.name)
         self._threads = []
 ````
 
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_recorder.py -v`
-Expected: PASS — 8 passed.
+Expected: PASS — 12 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -2374,6 +2484,8 @@ git commit -m "feat: gravação das trilhas com lacunas e troca de dispositivo"
 - [ ] **Step 1: Escrever o teste que falha** em `tests/test_controller.py`
 
 ````python
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -2522,6 +2634,67 @@ def test_pending_excludes_current_recording_and_processes_others(make, tmp_path)
     assert ctrl.pending() == [old]
     ctrl.process_pending()
     assert ctrl._pipeline.processed == [old]
+
+
+def _controller(tmp_path, recorder, pipeline, ask_title=lambda: None, run_async=lambda fn: fn()):
+    return Controller(
+        Config(output_dir=tmp_path), recorder, pipeline, FakeNotifier(),
+        ask_title=ask_title, now=Clock(), run_async=run_async,
+    )
+
+
+def test_just_stopped_session_is_not_pending_while_title_dialog_is_open(tmp_path):
+    deferred = []
+    recorder, pipeline = FakeRecorder(), FakePipeline()
+    ctrl = _controller(tmp_path, recorder, pipeline, run_async=deferred.append)
+    ctrl.start()
+    ctrl.stop()
+    assert ctrl.pending() == []  # diálogo de título ainda aberto
+    deferred.pop()()  # o usuário responde; processa
+    assert pipeline.processed == recorder.started
+    # O FakePipeline não apaga a sessão: depois de processada, ela deixa de estar "ocupada".
+    assert ctrl.pending() == recorder.started
+
+
+def test_new_session_is_not_pending_while_devices_open(tmp_path):
+    seen = []
+
+    class SlowRecorder(FakeRecorder):
+        def start(self, session_dir):
+            seen.append(ctrl.pending())
+            return super().start(session_dir)
+
+    ctrl = _controller(tmp_path, SlowRecorder(), FakePipeline())
+    ctrl.start()
+    assert seen == [[]]
+
+
+def test_title_dialog_failure_still_processes(tmp_path):
+    def broken_dialog():
+        raise RuntimeError("tkinter indisponível")
+
+    recorder, pipeline = FakeRecorder(), FakePipeline()
+    ctrl = _controller(tmp_path, recorder, pipeline, ask_title=broken_dialog)
+    ctrl.start()
+    ctrl.stop()
+    assert pipeline.processed == recorder.started
+    assert ctrl.pending() == recorder.started  # não ficou presa como "ocupada"
+
+
+def test_concurrent_start_creates_one_session(tmp_path):
+    class SlowRecorder(FakeRecorder):
+        def start(self, session_dir):
+            time.sleep(0.1)
+            return super().start(session_dir)
+
+    recorder = SlowRecorder()
+    ctrl = _controller(tmp_path, recorder, FakePipeline())
+    threads = [threading.Thread(target=ctrl.start) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(recorder.started) == 1
 ````
 
 - [ ] **Step 2: Rodar o teste e confirmar que falha**
@@ -2593,6 +2766,7 @@ class Controller:
         self._session: Path | None = None
         self._partial = False
         self._busy: set[Path] = set()
+        self._state_lock = threading.RLock()  # atalho e menu da bandeja chamam de threads diferentes
         self._process_lock = threading.Lock()
         self.on_change: Callable[[], None] = lambda: None
 
@@ -2607,52 +2781,68 @@ class Controller:
             self.start()
 
     def start(self) -> None:
-        if self.is_recording:
-            return
-        now = self._now()
-        session = new_session_dir(self._config.output_dir, now)
-        SessionMeta(started_at=now).save(session / META_FILE)
-        try:
-            tracks = self._recorder.start(session)
-        except NoAudioDeviceError as e:
-            shutil.rmtree(session)
-            self._notifier.error("Não foi possível gravar", str(e))
-            return
-        self._session = session
-        self._partial = len(tracks) < 2
-        if self._partial:
-            self._notifier.error("Gravação parcial", f"Só foi possível gravar: {', '.join(tracks)}.")
-        else:
-            self._notifier.info("Gravando…", "Aperte o atalho de novo para parar.")
+        with self._state_lock:
+            if self.is_recording:
+                return
+            now = self._now()
+            session = new_session_dir(self._config.output_dir, now)
+            SessionMeta(started_at=now).save(session / META_FILE)
+            self._session = session  # já antes de abrir os dispositivos: não aparece como pendente
+            try:
+                tracks = self._recorder.start(session)
+            except NoAudioDeviceError as e:
+                self._session = None
+                shutil.rmtree(session, ignore_errors=True)
+                self._notifier.error("Não foi possível gravar", str(e))
+                return
+            self._partial = len(tracks) < 2
+            if self._partial:
+                self._notifier.error("Gravação parcial", f"Só foi possível gravar: {', '.join(tracks)}.")
+            else:
+                self._notifier.info("Gravando…", "Aperte o atalho de novo para parar.")
         self.on_change()
 
     def stop(self) -> None:
-        if not self.is_recording:
-            return
-        session, self._session = self._session, None
-        self._recorder.stop()
-        meta = SessionMeta.load(session / META_FILE)
-        meta.ended_at = self._now()
-        meta.partial = self._partial
-        meta.save(session / META_FILE)
+        with self._state_lock:
+            if not self.is_recording:
+                return
+            session = self._session
+            self._busy.add(session)  # até o fim do processamento, não é "pendente"
+            self._session = None
+            self._recorder.stop()
+            try:
+                meta = SessionMeta.load(session / META_FILE)
+                meta.ended_at = self._now()
+                meta.partial = self._partial
+                meta.save(session / META_FILE)
+            except Exception:  # o pipeline deduz o fim pelos arquivos de áudio
+                log.exception("Falha ao registrar o fim da sessão %s", session.name)
         self.on_change()
         self._run_async(lambda: self._finish(session))
 
     def _finish(self, session: Path) -> None:
-        title = (self._ask_title() or "").strip()
-        if title:
-            meta = SessionMeta.load(session / META_FILE)
-            meta.title = title
-            meta.save(session / META_FILE)
+        try:
+            title = (self._ask_title() or "").strip()
+            if title:
+                meta = SessionMeta.load(session / META_FILE)
+                meta.title = title
+                meta.save(session / META_FILE)
+        except Exception:  # segue sem título: o Claude sugere um
+            log.exception("Falha ao registrar o título de %s", session.name)
         self._notifier.info("Processando…", "Transcrevendo e resumindo a reunião.")
-        self._process(session)
+        self._process(session)  # tira a sessão de _busy ao terminar
 
     def pending(self) -> list[Path]:
-        return [p for p in pending_sessions(self._config.output_dir, exclude=self._session) if p not in self._busy]
+        with self._state_lock:
+            return [
+                p for p in pending_sessions(self._config.output_dir, exclude=self._session) if p not in self._busy
+            ]
 
     def process_pending(self) -> None:
-        for session in self.pending():
-            self._busy.add(session)
+        with self._state_lock:
+            sessions = self.pending()
+            self._busy.update(sessions)
+        for session in sessions:
             self._run_async(lambda s=session: self._process(s))
 
     def _process(self, session: Path) -> None:
@@ -2684,7 +2874,7 @@ class Controller:
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_controller.py -v`
-Expected: PASS — 8 passed.
+Expected: PASS — 12 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -2779,6 +2969,7 @@ def test_search_ignores_case_and_accents(out_dir):
         {"reuniao_id": "2026-12-14 14h00 - Orçamento (2)", "fala": "[00:02] Outros: Outro ORCAMENTO aqui."}
     ]
     assert search(out_dir, "  ") == []
+    assert search(out_dir, "orcamento", limit=0) == []
 ````
 
 - [ ] **Step 2: Rodar o teste e confirmar que falha**
@@ -2875,7 +3066,7 @@ def read_transcript(out_dir: Path, meeting_id: str) -> str:
 def search(out_dir: Path, term: str, limit: int = 50) -> list[dict[str, str]]:
     """Falas das transcrições que contêm o termo (sem diferenciar maiúsculas e acentos)."""
     needle = normalize(term)
-    if not needle:
+    if not needle or limit <= 0:
         return []
     hits: list[dict[str, str]] = []
     for meeting_id, files in sorted(_index(out_dir).items(), reverse=True):
@@ -3583,7 +3774,7 @@ pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 - [ ] **Step 7: Rodar a suíte completa e a verificação estática**
 
 Run: `pytest -v`
-Expected: PASS — 86 passed, e `tests/test_integration.py` aparece como skipped/deselected.
+Expected: PASS — 95 passed, e `tests/test_integration.py` aparece como skipped/deselected.
 
 Run: `python -m py_compile src/meet_notes/audio_backend_win.py src/meet_notes/windows_ui.py src/meet_notes/__main__.py`
 Expected: sem saída (os três arquivos compilam).
