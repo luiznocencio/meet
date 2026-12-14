@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** App para Windows que grava uma reunião (som do PC + microfone em trilhas separadas), transcreve localmente com faster-whisper na GPU e gera um resumo em Markdown com o Claude, salvo em `Documentos\Reuniões`.
+**Goal:** App para Windows que grava uma reunião (som do PC + microfone em trilhas separadas), transcreve localmente com faster-whisper na GPU, gera um resumo em Markdown com o Claude Code do próprio PC (`claude -p`, usando a assinatura do usuário) e expõe as reuniões salvas a um servidor MCP só de leitura.
 
-**Architecture:** Pacote Python `meet_notes` em `src/`, com um módulo por responsabilidade. A lógica (gravação com backend injetável, junção das trilhas, resumo, pipeline, controlador) é testável em qualquer SO com dublês. Só três módulos dependem do Windows (`audio_backend_win.py`, `windows_ui.py`, `__main__.py`) e eles são importados apenas na inicialização do app.
+**Architecture:** Pacote Python `meet_notes` em `src/`, com um módulo por responsabilidade. A lógica (gravação com backend injetável, junção das trilhas, resumo via subprocesso, pipeline, controlador, leitura das reuniões e servidor MCP) é testável em qualquer SO com dublês. Só três módulos dependem do Windows (`audio_backend_win.py`, `windows_ui.py`, `__main__.py`) e eles são importados apenas na inicialização do app.
 
-**Tech Stack:** Python 3.12, faster-whisper (CTranslate2/CUDA), anthropic (SDK 2.x), soundcard (WASAPI), soxr, numpy, pystray, keyboard, win11toast, tkinter, pytest.
+**Tech Stack:** Python 3.12, faster-whisper (CTranslate2/CUDA), Claude Code CLI (`claude -p`), SDK MCP para Python (`mcp` 2.x, `MCPServer`), soundcard (WASAPI), soxr, numpy, pystray, keyboard, win11toast, tkinter, pytest.
 
 **Spec:** `docs/superpowers/specs/2026-12-14-roam-meeting-notes-agent-design.md`
 
@@ -14,14 +14,15 @@
 
 - Python `>=3.11` (usar 3.12 no Windows). Desenvolvimento e testes unitários rodam em qualquer SO; o app só roda no Windows.
 - O áudio nunca sai do PC. Só o texto da transcrição é enviado ao Claude.
-- Modelo do Claude padrão: `claude-opus-5-5`, configurável. Chamada via `client.beta.messages.create` com `betas=["server-side-fallback-2026-07-01"]`, `fallbacks="default"`, `output_config={"effort": "medium", "format": {"type": "json_schema", ...}}`, `max_tokens=16000`.
-- Credenciais do Claude: `ant auth login` (recomendado) ou `ANTHROPIC_API_KEY`. Nunca no `config.toml`.
+- Resumo pelo Claude Code: `claude -p <instrução ASCII> --output-format json --json-schema <SCHEMA> --tools "" --disallowedTools "mcp__*" --no-session-persistence --model <modelo_claude> --system-prompt-file <arquivo>`, transcrição pela entrada padrão, resultado em `structured_output`. Rodar em `%LOCALAPPDATA%\meet-notes\claude-cwd` (pasta vazia). Não usar `--bare` (ele não usa o login da assinatura). Modelo padrão: `opus`.
+- Sem chave de API e sem a dependência `anthropic`: o Claude Code usa o login do usuário.
+- Servidor MCP `reunioes` (stdio, `mcp>=2.3`, `from mcp.server import MCPServer`): só leitura, 4 ferramentas (`listar_reunioes`, `ler_resumo`, `ler_transcricao`, `buscar`), anotadas com `read_only_hint=True`. Nunca escrever no stdout (log no stderr).
 - Whisper: `large-v3-turbo` em `cuda`/`float16`; reserva `small` em `cpu`/`int8`. Filtro VAD ligado.
 - Fixar `av>=14,<17`: o `av` 17+ quebra o `faster-whisper` 1.2 (`open() got an unexpected keyword argument 'metadata_errors'`).
 - WAV gravado: 16 kHz, mono, 16 bits. Lacunas maiores que 0,5 s viram silêncio para manter a linha do tempo.
 - Rótulos de quem falou: exatamente `Você` e `Outros`.
 - Remoção de eco: tolerância de ±1,5 s e similaridade ≥ 0,8 (`difflib.SequenceMatcher` sobre texto normalizado).
-- Resumo: 1 chamada inicial + até 3 retentativas, esperando 5 s, 20 s e 60 s, só para falhas temporárias (conexão, 429, 5xx, JSON inválido).
+- Resumo: 1 chamada inicial + até 3 retentativas, esperando 5 s, 20 s e 60 s, para falhas temporárias (`is_error`, código de saída ≠ 0, saída não JSON, timeout de 600 s, `structured_output` fora do schema). Sem `claude` no PATH ou sem `structured_output` (recusa): falha na hora.
 - Menos de 60 s de fala detectada: não chama o Claude, grava só a transcrição.
 - O áudio só é apagado depois que o resumo foi gravado (ou no caso "sem fala"). `manter_audio = true` move os `.wav` para `Reuniões\audio\`.
 - Nomes de arquivo: `AAAA-MM-DD HHhMM - <título>.md` e `... - transcrição.md`; título sem `<>:"/\|?*`, cortado em 80 caracteres; nunca sobrescrever (sufixo ` (2)`).
@@ -38,11 +39,13 @@
 | `src/meet_notes/merger.py` | Junta as trilhas, remove eco, formata a transcrição |
 | `src/meet_notes/writer.py` | Nomes de arquivo seguros, cabeçalho, gravação dos `.md` |
 | `src/meet_notes/session.py` | Layout de `Reuniões/.em-andamento/<id>/`, pendências, cache da transcrição |
-| `src/meet_notes/summarizer.py` | Prompt, schema JSON, chamada ao Claude com retentativas, Markdown das seções |
+| `src/meet_notes/summarizer.py` | Prompt, schema JSON, chamada ao `claude -p` com retentativas, Markdown das seções |
 | `src/meet_notes/transcriber.py` | faster-whisper com reserva na CPU e DLLs do CUDA no Windows |
 | `src/meet_notes/pipeline.py` | Transcrever → juntar → resumir → gravar → limpar |
 | `src/meet_notes/recorder.py` | Duas trilhas, conversão para 16 kHz, lacunas, troca de dispositivo |
 | `src/meet_notes/controller.py` | Iniciar/parar, título, processamento em segundo plano, pendências |
+| `src/meet_notes/library.py` | Lista, lê e pesquisa as reuniões salvas (só leitura) |
+| `src/meet_notes/mcp_server.py` | Servidor MCP `reunioes` sobre o `library.py` |
 | `src/meet_notes/audio_backend_win.py` | Captura WASAPI (loopback + microfone) com a biblioteca soundcard |
 | `src/meet_notes/windows_ui.py` | Bandeja, atalho global, notificações, diálogo de título |
 | `src/meet_notes/__main__.py` | Monta tudo e inicia o app |
@@ -86,8 +89,8 @@ Os comandos `pytest` abaixo assumem o ambiente ativado.
   - `models.Utterance(start: float, speaker: str, text: str)` (frozen)
   - `models.Summary(title: str, markdown: str)` (frozen)
   - `models.SessionMeta(started_at: datetime, ended_at: datetime | None = None, title: str | None = None, partial: bool = False, transcript_file: str | None = None)` com `save(path: Path) -> None` e `SessionMeta.load(path: Path) -> SessionMeta`
-  - `config.Config(output_dir: Path, hotkey="ctrl+alt+r", whisper_model="large-v3-turbo", whisper_fallback_model="small", language: str | None = None, claude_model="claude-opus-5-5", keep_audio=False)` (frozen)
-  - `config.load_config(path: Path) -> Config`, `config.default_config_path(env=os.environ) -> Path`, `config.default_output_dir() -> Path`
+  - `config.Config(output_dir: Path, hotkey="ctrl+alt+r", whisper_model="large-v3-turbo", whisper_fallback_model="small", language: str | None = None, claude_model="opus", keep_audio=False)` (frozen)
+  - `config.load_config(path: Path) -> Config`, `config.default_config_path(env=os.environ) -> Path`, `config.default_claude_work_dir(env=os.environ) -> Path`, `config.default_output_dir() -> Path`
 
 - [ ] **Step 1: Criar `pyproject.toml`, `.gitignore` e `src/meet_notes/__init__.py` (vazio)**
 
@@ -99,15 +102,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "meet-notes"
 version = "0.1.0"
-description = "Grava reuniões no Windows, transcreve localmente e gera resumo com o Claude"
+description = "Grava reuniões no Windows, transcreve localmente e gera resumo com o Claude Code"
 requires-python = ">=3.11"
 dependencies = [
-    "anthropic>=2.20",
     "faster-whisper>=1.2",
     "av>=14,<17",  # av 17+ quebra o faster-whisper 1.2 (metadata_errors)
     "numpy>=1.26",
     "soxr>=0.5",
     "Pillow>=10",
+    "mcp>=2.3",
     "soundcard>=0.4.6; sys_platform == 'win32'",
     "pystray>=0.19; sys_platform == 'win32'",
     "keyboard>=0.13; sys_platform == 'win32'",
@@ -123,6 +126,7 @@ dev = ["pytest>=8", "pyttsx3>=2.98; sys_platform == 'win32'"]
 
 [project.scripts]
 meet-notes = "meet_notes.__main__:main"
+meet-notes-mcp = "meet_notes.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -147,14 +151,20 @@ Depois instale o pacote em modo editável. No Windows: `pip install -e ".[gpu,de
 ````python
 from pathlib import Path
 
-from meet_notes.config import Config, default_config_path, default_output_dir, load_config
+from meet_notes.config import (
+    Config,
+    default_claude_work_dir,
+    default_config_path,
+    default_output_dir,
+    load_config,
+)
 
 
 def test_missing_file_uses_defaults(tmp_path):
     cfg = load_config(tmp_path / "nao-existe.toml")
     assert cfg == Config(output_dir=default_output_dir())
     assert cfg.language is None
-    assert cfg.claude_model == "claude-opus-5-5"
+    assert cfg.claude_model == "opus"
     assert cfg.keep_audio is False
 
 
@@ -188,6 +198,13 @@ def test_default_config_path_uses_appdata():
 
 def test_default_config_path_without_appdata():
     assert default_config_path({}) == Path.home() / ".config" / "meet-notes" / "config.toml"
+
+
+def test_default_claude_work_dir():
+    assert default_claude_work_dir({"LOCALAPPDATA": "C:/Users/x/AppData/Local"}) == Path(
+        "C:/Users/x/AppData/Local/meet-notes/claude-cwd"
+    )
+    assert default_claude_work_dir({}) == Path.home() / ".cache" / "meet-notes" / "claude-cwd"
 ````
 
 - [ ] **Step 3: Rodar o teste e confirmar que falha**
@@ -288,7 +305,7 @@ class Config:
     whisper_model: str = "large-v3-turbo"
     whisper_fallback_model: str = "small"
     language: str | None = None  # None = detecção automática
-    claude_model: str = "claude-opus-5-5"
+    claude_model: str = "opus"  # apelido ou nome completo aceito pelo Claude Code
     keep_audio: bool = False
 
 
@@ -296,6 +313,13 @@ def default_config_path(env: Mapping[str, str] = os.environ) -> Path:
     appdata = env.get("APPDATA")
     base = Path(appdata) if appdata else Path.home() / ".config"
     return base / "meet-notes" / "config.toml"
+
+
+def default_claude_work_dir(env: Mapping[str, str] = os.environ) -> Path:
+    """Pasta vazia onde o `claude -p` roda, longe de CLAUDE.md, hooks e .mcp.json de projetos."""
+    local = env.get("LOCALAPPDATA")
+    base = Path(local) if local else Path.home() / ".cache"
+    return base / "meet-notes" / "claude-cwd"
 
 
 def default_output_dir() -> Path:
@@ -324,7 +348,7 @@ def load_config(path: Path) -> Config:
 - [ ] **Step 6: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_config.py -v`
-Expected: PASS — 4 passed.
+Expected: PASS — 5 passed.
 
 - [ ] **Step 7: Commit**
 
@@ -875,37 +899,39 @@ git commit -m "feat: pasta da sessão, pendências e cache da transcrição"
 
 ---
 
-### Task 5: Resumo com o Claude
+### Task 5: Resumo com o Claude Code
 
 **Files:**
 - Create: `src/meet_notes/summarizer.py`
 - Test: `tests/test_summarizer.py`
 
 **Interfaces:**
-- Consumes: `models.Summary` (Task 1). SDK `anthropic` 2.x (que usa `httpx2`, por isso o teste importa `httpx2`).
+- Consumes: `models.Summary` (Task 1). O executável `claude` (Claude Code CLI) no PATH; nos testes, `subprocess.run` e `shutil.which` são substituídos por dublês.
 - Produces:
   - `summarizer.SummaryError(Exception)`
-  - `summarizer.SCHEMA: dict`, `summarizer.SYSTEM_PROMPT: str`, `summarizer.RETRY_DELAYS_S = (5, 20, 60)`
+  - `summarizer.SCHEMA: dict`, `summarizer.SYSTEM_PROMPT: str`, `summarizer.INSTRUCTION: str` (só ASCII), `summarizer.PROMPT_FILE = "prompt_sistema.txt"`, `summarizer.RETRY_DELAYS_S = (5, 20, 60)`, `summarizer.CLAUDE_TIMEOUT_S = 600`
   - `summarizer.build_user_message(transcript_text: str) -> str`
   - `summarizer.validate(data: object) -> dict` (levanta `ValueError`)
   - `summarizer.render_sections(data: dict) -> str` (Markdown das seis seções, "Nada registrado" quando vazio)
-  - `summarizer.Summarizer(client, model: str, sleep=time.sleep, delays=RETRY_DELAYS_S)` com `summarize(transcript_text: str) -> Summary` (levanta `SummaryError`)
-  - `summarizer.build_summarizer(model: str) -> Summarizer | None` (`None` sem credenciais)
+  - `summarizer.build_command(exe: str, model: str, prompt_file: Path) -> list[str]`
+  - `summarizer.ClaudeCodeSummarizer(model: str, work_dir: Path, run=subprocess.run, which=shutil.which, sleep=time.sleep, delays=RETRY_DELAYS_S)` com `is_available() -> bool` e `summarize(transcript_text: str) -> Summary` (levanta `SummaryError`)
 
 - [ ] **Step 1: Escrever o teste que falha** em `tests/test_summarizer.py`
 
 ````python
 import json
-from types import SimpleNamespace
+import subprocess
 
-import anthropic
-import httpx2 as httpx
 import pytest
 
 from meet_notes.summarizer import (
+    INSTRUCTION,
+    PROMPT_FILE,
     SCHEMA,
-    Summarizer,
+    SYSTEM_PROMPT,
+    ClaudeCodeSummarizer,
     SummaryError,
+    build_command,
     build_user_message,
     render_sections,
     validate,
@@ -927,36 +953,35 @@ FULL = {
 EMPTY = {k: ([] if isinstance(v, list) else "") for k, v in FULL.items()}
 
 
-def _response(text, stop_reason="end_turn"):
-    return SimpleNamespace(stop_reason=stop_reason, content=[SimpleNamespace(type="text", text=text)])
+def _ok(output=FULL):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "", "structured_output": output})
 
 
-class FakeClient:
-    """Imita client.beta.messages.create devolvendo itens de uma fila (resposta ou exceção)."""
+def _error(message="Claude usage limit reached"):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": message})
+
+
+class FakeRun:
+    """Imita subprocess.run devolvendo itens de uma fila: (stdout, returncode) ou uma exceção."""
 
     def __init__(self, *outcomes):
         self.outcomes = list(outcomes)
         self.calls = []
-        self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
 
-    def _create(self, **kwargs):
-        self.calls.append(kwargs)
+    def __call__(self, command, **kwargs):
+        self.calls.append((command, kwargs))
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
-        return outcome
+        stdout, code = outcome if isinstance(outcome, tuple) else (outcome, 0)
+        return subprocess.CompletedProcess(command, code, stdout=stdout, stderr="")
 
 
-def _request():
-    return httpx.Request("POST", "https://api.anthropic.com/v1/messages")
-
-
-def _connection_error():
-    return anthropic.APIConnectionError(request=_request())
-
-
-def _status_error(cls, code):
-    return cls("erro", response=httpx.Response(code, request=_request()), body=None)
+def _summarizer(tmp_path, run, which=lambda name: "C:/bin/claude.exe", sleeps=None):
+    return ClaudeCodeSummarizer(
+        "opus", tmp_path / "claude-cwd", run=run, which=which,
+        sleep=(sleeps.append if sleeps is not None else lambda s: None),
+    )
 
 
 def test_render_full_sections():
@@ -971,8 +996,7 @@ def test_render_full_sections():
 
 
 def test_render_empty_sections():
-    md = render_sections(EMPTY)
-    assert md.count("Nada registrado") == 7
+    assert render_sections(EMPTY).count("Nada registrado") == 7
 
 
 def test_validate_rejects_missing_keys():
@@ -984,66 +1008,67 @@ def test_build_user_message_wraps_transcript():
     assert build_user_message("[00:01] Outros: Oi") == "<transcricao>\n[00:01] Outros: Oi\n</transcricao>"
 
 
-def test_summarize_success_sends_expected_request():
-    client = FakeClient(_response(json.dumps(FULL)))
-    summary = Summarizer(client, "claude-opus-5-5", sleep=lambda s: None).summarize("[00:01] Outros: Oi")
+def test_build_command_disables_tools_and_mcp(tmp_path):
+    cmd = build_command("claude.exe", "opus", tmp_path / "p.txt")
+    assert cmd[:3] == ["claude.exe", "-p", INSTRUCTION]
+    assert INSTRUCTION.isascii()
+    assert cmd[cmd.index("--tools") + 1] == ""
+    assert cmd[cmd.index("--disallowedTools") + 1] == "mcp__*"
+    assert cmd[cmd.index("--model") + 1] == "opus"
+    assert json.loads(cmd[cmd.index("--json-schema") + 1]) == SCHEMA
+    assert "--no-session-persistence" in cmd
+    assert cmd[cmd.index("--system-prompt-file") + 1] == str(tmp_path / "p.txt")
+
+
+def test_summarize_success(tmp_path):
+    run = FakeRun(_ok())
+    summary = _summarizer(tmp_path, run).summarize("[00:01] Outros: Oi")
     assert summary.title == "Planejamento do Q1"
     assert "## Decisões" in summary.markdown
-    call = client.calls[0]
-    assert call["model"] == "claude-opus-5-5"
-    assert call["fallbacks"] == "default"
-    assert call["betas"] == ["server-side-fallback-2026-07-01"]
-    assert call["output_config"]["format"] == {"type": "json_schema", "schema": SCHEMA}
-    assert "<transcricao>" in call["messages"][0]["content"]
+    command, kwargs = run.calls[0]
+    assert command[0] == "C:/bin/claude.exe"
+    assert kwargs["input"] == "<transcricao>\n[00:01] Outros: Oi\n</transcricao>"
+    assert kwargs["cwd"] == tmp_path / "claude-cwd"
+    assert kwargs["encoding"] == "utf-8"
+    assert (tmp_path / "claude-cwd" / PROMPT_FILE).read_text(encoding="utf-8") == SYSTEM_PROMPT
 
 
-def test_retries_connection_errors_then_succeeds():
+def test_retries_temporary_failures_then_succeeds(tmp_path):
     sleeps = []
-    client = FakeClient(_connection_error(), _response("não é json"), _response(json.dumps(FULL)))
-    summary = Summarizer(client, "m", sleep=sleeps.append).summarize("t")
+    run = FakeRun(_error(), ("não é json", 1), subprocess.TimeoutExpired("claude", 600), _ok())
+    summary = _summarizer(tmp_path, run, sleeps=sleeps).summarize("t")
     assert summary.title == "Planejamento do Q1"
-    assert sleeps == [5, 20]
-
-
-def test_gives_up_after_all_retries():
-    sleeps = []
-    client = FakeClient(*[_connection_error() for _ in range(4)])
-    with pytest.raises(SummaryError):
-        Summarizer(client, "m", sleep=sleeps.append).summarize("t")
     assert sleeps == [5, 20, 60]
-    assert len(client.calls) == 4
 
 
-def test_auth_error_fails_immediately():
-    client = FakeClient(_status_error(anthropic.AuthenticationError, 401))
-    with pytest.raises(SummaryError, match="401"):
-        Summarizer(client, "m", sleep=lambda s: None).summarize("t")
-    assert len(client.calls) == 1
+def test_gives_up_after_all_retries(tmp_path):
+    sleeps = []
+    run = FakeRun(*[_error() for _ in range(4)])
+    with pytest.raises(SummaryError, match="usage limit"):
+        _summarizer(tmp_path, run, sleeps=sleeps).summarize("t")
+    assert sleeps == [5, 20, 60]
+    assert len(run.calls) == 4
 
 
-def test_refusal_fails_immediately():
-    client = FakeClient(_response("", stop_reason="refusal"))
-    with pytest.raises(SummaryError, match="recusou"):
-        Summarizer(client, "m", sleep=lambda s: None).summarize("t")
+def test_invalid_structured_output_is_retried(tmp_path):
+    run = FakeRun(_ok({"titulo_sugerido": "x"}), _ok())
+    assert _summarizer(tmp_path, run).summarize("t").title == "Planejamento do Q1"
 
 
-def test_build_summarizer_with_api_key(monkeypatch):
-    from meet_notes.summarizer import build_summarizer
+def test_missing_structured_output_fails_immediately(tmp_path):
+    run = FakeRun(json.dumps({"is_error": False, "result": "Não posso ajudar com isso."}))
+    with pytest.raises(SummaryError, match="estruturado"):
+        _summarizer(tmp_path, run).summarize("t")
+    assert len(run.calls) == 1
 
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-teste")
-    assert isinstance(build_summarizer("claude-opus-5-5"), Summarizer)
 
-
-def test_build_summarizer_without_credentials(monkeypatch, tmp_path):
-    from meet_notes.summarizer import build_summarizer
-
-    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    monkeypatch.setenv("APPDATA", str(tmp_path))
-    assert build_summarizer("claude-opus-5-5") is None
+def test_claude_not_installed(tmp_path):
+    run = FakeRun()
+    summarizer = _summarizer(tmp_path, run, which=lambda name: None)
+    assert summarizer.is_available() is False
+    with pytest.raises(SummaryError, match="não encontrado"):
+        summarizer.summarize("t")
+    assert run.calls == []
 ````
 
 - [ ] **Step 2: Rodar o teste e confirmar que falha**
@@ -1054,22 +1079,28 @@ Expected: FAIL — `ModuleNotFoundError: No module named 'meet_notes.summarizer'
 - [ ] **Step 3: Implementar** `src/meet_notes/summarizer.py`
 
 ````python
-"""Envia a transcrição (só texto) ao Claude e devolve o resumo em Markdown."""
+"""Gera o resumo chamando o Claude Code instalado no PC (`claude -p`), só com texto."""
 from __future__ import annotations
 
 import json
 import logging
+import shutil
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Sequence
-
-import anthropic
+from pathlib import Path
 
 from meet_notes.models import Summary
 
 log = logging.getLogger(__name__)
 
 RETRY_DELAYS_S = (5, 20, 60)
+CLAUDE_TIMEOUT_S = 600
 EMPTY = "Nada registrado"
+# Só ASCII: no Windows o argumento pode passar pelo cmd.exe (instalação via npm).
+INSTRUCTION = "Summarize the meeting transcript given on stdin, following the system prompt."
+PROMPT_FILE = "prompt_sistema.txt"
 
 SYSTEM_PROMPT = """\
 Você é um assistente que lê a transcrição de uma reunião e extrai as informações \
@@ -1089,7 +1120,9 @@ coloque o que o usuário ("Você") disse que vai fazer.
 - Listas sem conteúdo ficam vazias.
 - Escreva tudo em português do Brasil, mesmo que haja trechos em outro idioma.
 - "titulo_sugerido": até 8 palavras, descrevendo o assunto principal.
-- "resumo_geral": 3 a 6 frases sobre os principais assuntos."""
+- "resumo_geral": 3 a 6 frases sobre os principais assuntos.
+- "citados": todos os números, valores, datas, prazos e nomes de pessoas ou empresas \
+mencionados, cada um com um contexto curto (ex.: "R$ 50 mil: orçamento do evento")."""
 
 _ITEM = {
     "type": "object",
@@ -1134,6 +1167,10 @@ SCHEMA = {
 
 class SummaryError(Exception):
     """O resumo não pôde ser gerado. A transcrição continua válida."""
+
+
+class _TemporaryError(Exception):
+    """Falha que pode passar sozinha (rede, limite de uso, resposta inválida)."""
 
 
 def build_user_message(transcript_text: str) -> str:
@@ -1187,66 +1224,89 @@ def render_sections(data: dict) -> str:
     return "\n".join(lines)
 
 
-class Summarizer:
+def build_command(exe: str, model: str, prompt_file: Path) -> list[str]:
+    return [
+        exe, "-p", INSTRUCTION,
+        "--output-format", "json",
+        "--json-schema", json.dumps(SCHEMA, separators=(",", ":")),
+        "--tools", "",                  # sem ferramentas: só lê o texto e responde
+        "--disallowedTools", "mcp__*",  # nem servidores MCP (inclusive o de reuniões)
+        "--no-session-persistence",
+        "--model", model,
+        "--system-prompt-file", str(prompt_file),
+    ]
+
+
+class ClaudeCodeSummarizer:
     def __init__(
         self,
-        client: anthropic.Anthropic,
         model: str,
+        work_dir: Path,
+        run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+        which: Callable[[str], str | None] = shutil.which,
         sleep: Callable[[float], None] = time.sleep,
         delays: Sequence[float] = RETRY_DELAYS_S,
     ) -> None:
-        self._client = client
         self._model = model
+        self._work_dir = work_dir  # pasta vazia: nada de CLAUDE.md, hooks ou .mcp.json de projetos
+        self._run = run
+        self._which = which
         self._sleep = sleep
         self._delays = list(delays)
 
+    def is_available(self) -> bool:
+        return self._which("claude") is not None
+
     def summarize(self, transcript_text: str) -> Summary:
         """Uma chamada inicial e até len(delays) retentativas para falhas temporárias."""
+        exe = self._which("claude")
+        if exe is None:
+            raise SummaryError("Claude Code não encontrado. Instale e faça login (veja o README).")
+        self._work_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = self._work_dir / PROMPT_FILE
+        prompt_file.write_text(SYSTEM_PROMPT, encoding="utf-8")
+        command = build_command(exe, self._model, prompt_file)
+
         last_error: Exception | None = None
         for attempt, delay in enumerate([0, *self._delays]):
             if delay:
                 log.info("Retentando resumo em %ss (tentativa %d)", delay, attempt + 1)
                 self._sleep(delay)
             try:
-                return self._call(transcript_text)
-            except (anthropic.APIConnectionError, anthropic.RateLimitError, anthropic.InternalServerError) as e:
+                return self._call(command, transcript_text)
+            except _TemporaryError as e:
+                log.warning("Falha temporária no resumo: %s", e)
                 last_error = e
-            except ValueError as e:  # JSON inválido conta como falha temporária
-                last_error = e
-            except anthropic.APIStatusError as e:  # 400/401/403/404: tentar de novo não resolve
-                raise SummaryError(f"Erro da API do Claude ({e.status_code}): {e.message}") from e
-        raise SummaryError(f"Falha ao gerar resumo após várias tentativas: {last_error}") from last_error
+        raise SummaryError(f"Falha ao gerar o resumo após várias tentativas: {last_error}") from last_error
 
-    def _call(self, transcript_text: str) -> Summary:
-        response = self._client.beta.messages.create(
-            model=self._model,
-            max_tokens=16000,
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": build_user_message(transcript_text)}],
-            output_config={
-                "effort": "medium",
-                "format": {"type": "json_schema", "schema": SCHEMA},
-            },
-        )
-        if response.stop_reason == "refusal":
-            raise SummaryError("O Claude recusou resumir esta reunião.")
-        if response.stop_reason == "max_tokens":
-            raise SummaryError("A resposta do Claude foi cortada (max_tokens).")
-        text = next((b.text for b in response.content if b.type == "text"), None)
-        if text is None:
-            raise ValueError("resposta sem bloco de texto")
-        data = validate(json.loads(text))  # json.JSONDecodeError é subclasse de ValueError
-        return Summary(title=data["titulo_sugerido"].strip(), markdown=render_sections(data))
-
-
-def build_summarizer(model: str) -> Summarizer | None:
-    """Cria o Summarizer se houver credenciais (ANTHROPIC_API_KEY ou `ant auth login`)."""
-    client = anthropic.Anthropic(max_retries=0)  # as retentativas ficam com o Summarizer
-    if not any(getattr(client, attr, None) for attr in ("api_key", "auth_token", "credentials")):
-        return None
-    return Summarizer(client, model)
+    def _call(self, command: list[str], transcript_text: str) -> Summary:
+        try:
+            proc = self._run(
+                command,
+                input=build_user_message(transcript_text),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                cwd=self._work_dir,
+                timeout=CLAUDE_TIMEOUT_S,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise _TemporaryError("o Claude Code demorou demais para responder") from e
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError as e:
+            raise _TemporaryError(f"saída inesperada do Claude Code (código {proc.returncode}): {proc.stderr.strip()[:300]}") from e
+        if proc.returncode != 0 or data.get("is_error"):
+            raise _TemporaryError(str(data.get("result", "erro desconhecido"))[:300])
+        output = data.get("structured_output")
+        if output is None:
+            raise SummaryError("O Claude não devolveu o resumo estruturado (pode ter recusado).")
+        try:
+            output = validate(output)
+        except ValueError as e:
+            raise _TemporaryError(f"resumo fora do formato: {e}") from e
+        return Summary(title=output["titulo_sugerido"].strip(), markdown=render_sections(output))
 ````
 
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
@@ -1258,7 +1318,7 @@ Expected: PASS — 11 passed.
 
 ```bash
 git add src/meet_notes/summarizer.py tests/test_summarizer.py
-git commit -m "feat: resumo estruturado com o Claude e retentativas"
+git commit -m "feat: resumo estruturado com o Claude Code e retentativas"
 ```
 
 ---
@@ -1508,7 +1568,7 @@ git commit -m "feat: transcrição local na GPU com reserva na CPU"
   - `pipeline.MIN_SPEECH_S = 60.0`
   - `pipeline.STATUS_OK = "ok"`, `STATUS_PENDING = "resumo_pendente"`, `STATUS_NO_SPEECH = "sem_fala"`
   - `pipeline.PipelineResult(status: str, transcript_path: Path, summary_path: Path | None = None, message: str = "")`
-  - `pipeline.Pipeline(config: Config, transcriber, summarizer | None)` com `process(session_dir: Path) -> PipelineResult`
+  - `pipeline.Pipeline(config: Config, transcriber, summarizer)` com `process(session_dir: Path) -> PipelineResult`
 
 - [ ] **Step 1: Escrever o teste que falha** em `tests/test_pipeline.py`
 
@@ -1631,14 +1691,6 @@ def test_summary_failure_keeps_session_and_reprocess_uses_cache(setup):
     ]
 
 
-def test_missing_credentials_leaves_summary_pending(setup):
-    cfg, session = setup()
-    result = Pipeline(cfg, FakeTranscriber(LONG_MINE, LONG_OTHERS), None).process(session)
-    assert result.status == STATUS_PENDING
-    assert "Credenciais" in result.message
-    assert session.exists()
-
-
 def test_interrupted_session_without_end_time(setup):
     cfg, session = setup()
     SessionMeta(started_at=START).save(session / META_FILE)
@@ -1704,7 +1756,7 @@ class PipelineResult:
 
 class Pipeline:
     def __init__(
-        self, config: Config, transcriber: TranscriberLike, summarizer: SummarizerLike | None
+        self, config: Config, transcriber: TranscriberLike, summarizer: SummarizerLike
     ) -> None:
         self._config = config
         self._transcriber = transcriber
@@ -1732,8 +1784,6 @@ class Pipeline:
             return PipelineResult(STATUS_NO_SPEECH, path, message="Nada relevante gravado.")
 
         try:
-            if self._summarizer is None:
-                raise SummaryError("Credenciais do Claude não configuradas.")
             summary = self._summarizer.summarize(to_transcript_text(utterances))
         except SummaryError as e:
             log.warning("Resumo pendente para %s: %s", session_dir.name, e)
@@ -1762,7 +1812,7 @@ class Pipeline:
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_pipeline.py -v`
-Expected: PASS — 7 passed.
+Expected: PASS — 6 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -2541,7 +2591,373 @@ git commit -m "feat: controlador de gravação, título e pendências"
 
 ---
 
-### Task 10: Integração com o Windows, ponto de entrada e documentação
+### Task 10: Leitura das reuniões salvas
+
+**Files:**
+- Create: `src/meet_notes/library.py`
+- Test: `tests/test_library.py`
+
+**Interfaces:**
+- Consumes: `merger.normalize` (Task 2). Os nomes de arquivo gerados pelo `writer` (Task 3): resumo `<id>.md`, transcrição `<base> - transcrição.md` (e `<base> - transcrição (2).md` quando duplicado).
+- Produces:
+  - `library.MeetingNotFound(Exception)`
+  - `library.MeetingInfo(id: str, date: str, title: str, has_summary: bool)` (frozen); `id` é `"AAAA-MM-DD HHhMM - Título"`
+  - `library.list_meetings(out_dir: Path, limit: int = 20) -> list[MeetingInfo]` (mais recentes primeiro)
+  - `library.read_summary(out_dir: Path, meeting_id: str) -> str` e `library.read_transcript(out_dir: Path, meeting_id: str) -> str` (levantam `MeetingNotFound`; só aceitam ids que existem no índice, o que impede ler fora da pasta)
+  - `library.search(out_dir: Path, term: str, limit: int = 50) -> list[dict[str, str]]` com chaves `reuniao_id` e `fala`
+
+- [ ] **Step 1: Escrever o teste que falha** em `tests/test_library.py`
+
+````python
+import pytest
+
+from meet_notes.library import (
+    MeetingInfo,
+    MeetingNotFound,
+    list_meetings,
+    read_summary,
+    read_transcript,
+    search,
+)
+
+
+@pytest.fixture
+def out_dir(tmp_path):
+    files = {
+        "2026-12-14 14h00 - Orçamento.md": "# Reunião: Orçamento\nresumo A",
+        "2026-12-14 14h00 - Orçamento - transcrição.md": (
+            "# Transcrição: Orçamento\n\n[00:01] Outros: O orçamento é de 50 mil.\n[00:05] Você: Ok."
+        ),
+        "2026-12-14 14h00 - Orçamento (2).md": "resumo B",
+        "2026-12-14 14h00 - Orçamento - transcrição (2).md": "[00:02] Outros: Outro ORCAMENTO aqui.",
+        "2026-12-15 09h30 - Reunião - transcrição.md": "[00:03] Outros: Sem resumo ainda.",
+        "README.md": "não é reunião",
+    }
+    for name, text in files.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    (tmp_path / ".em-andamento").mkdir()
+    return tmp_path
+
+
+def test_list_meetings_newest_first(out_dir):
+    assert list_meetings(out_dir) == [
+        MeetingInfo("2026-12-15 09h30 - Reunião", "15/12/2026 09h30", "Reunião", has_summary=False),
+        MeetingInfo("2026-12-14 14h00 - Orçamento (2)", "14/12/2026 14h00", "Orçamento (2)", has_summary=True),
+        MeetingInfo("2026-12-14 14h00 - Orçamento", "14/12/2026 14h00", "Orçamento", has_summary=True),
+    ]
+
+
+def test_list_meetings_limit_and_missing_dir(out_dir, tmp_path):
+    assert len(list_meetings(out_dir, limit=1)) == 1
+    assert list_meetings(tmp_path / "nao-existe") == []
+
+
+def test_read_summary_and_transcript(out_dir):
+    assert read_summary(out_dir, "2026-12-14 14h00 - Orçamento") == "# Reunião: Orçamento\nresumo A"
+    assert read_summary(out_dir, "2026-12-14 14h00 - Orçamento (2)") == "resumo B"
+    assert "50 mil" in read_transcript(out_dir, "2026-12-14 14h00 - Orçamento")
+    assert "ORCAMENTO" in read_transcript(out_dir, "2026-12-14 14h00 - Orçamento (2)")
+
+
+def test_read_errors(out_dir):
+    with pytest.raises(MeetingNotFound, match="ainda não tem resumo"):
+        read_summary(out_dir, "2026-12-15 09h30 - Reunião")
+    with pytest.raises(MeetingNotFound, match="não encontrada"):
+        read_transcript(out_dir, "../../segredo")
+
+
+def test_search_ignores_case_and_accents(out_dir):
+    assert search(out_dir, "orcamento") == [
+        {"reuniao_id": "2026-12-14 14h00 - Orçamento (2)", "fala": "[00:02] Outros: Outro ORCAMENTO aqui."},
+        {"reuniao_id": "2026-12-14 14h00 - Orçamento", "fala": "[00:01] Outros: O orçamento é de 50 mil."},
+    ]
+    assert search(out_dir, "orçamento", limit=1) == [
+        {"reuniao_id": "2026-12-14 14h00 - Orçamento (2)", "fala": "[00:02] Outros: Outro ORCAMENTO aqui."}
+    ]
+    assert search(out_dir, "  ") == []
+````
+
+- [ ] **Step 2: Rodar o teste e confirmar que falha**
+
+Run: `pytest tests/test_library.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'meet_notes.library'`.
+
+- [ ] **Step 3: Implementar** `src/meet_notes/library.py`
+
+````python
+"""Leitura das reuniões já salvas na pasta de saída (usado pelo servidor MCP). Só leitura."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from meet_notes.merger import normalize
+
+# "2026-12-14 14h00 - Título - transcrição (2).md" -> id "2026-12-14 14h00 - Título (2)"
+_TRANSCRIPT = re.compile(r"^(?P<base>.+) - transcrição(?P<dup> \(\d+\))?\.md$")
+_ID = re.compile(r"^(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2}) (?P<hh>\d{2})h(?P<mm>\d{2}) - (?P<title>.+)$")
+
+
+class MeetingNotFound(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class MeetingInfo:
+    id: str
+    date: str  # "14/12/2026 14h00"
+    title: str
+    has_summary: bool
+
+
+@dataclass
+class _Files:
+    summary: Path | None = None
+    transcript: Path | None = None
+
+
+def _index(out_dir: Path) -> dict[str, _Files]:
+    index: dict[str, _Files] = {}
+    if not out_dir.is_dir():
+        return index
+    for path in out_dir.glob("*.md"):
+        match = _TRANSCRIPT.match(path.name)
+        if match:
+            meeting_id = match["base"] + (match["dup"] or "")
+            index.setdefault(meeting_id, _Files()).transcript = path
+        elif _ID.match(path.stem):
+            index.setdefault(path.stem, _Files()).summary = path
+    return {k: v for k, v in index.items() if _ID.match(k)}
+
+
+def list_meetings(out_dir: Path, limit: int = 20) -> list[MeetingInfo]:
+    """Mais recentes primeiro."""
+    result = []
+    for meeting_id, files in sorted(_index(out_dir).items(), reverse=True)[: max(limit, 0)]:
+        m = _ID.match(meeting_id)
+        result.append(
+            MeetingInfo(
+                id=meeting_id,
+                date=f"{m['d']}/{m['m']}/{m['y']} {m['hh']}h{m['mm']}",
+                title=m["title"],
+                has_summary=files.summary is not None,
+            )
+        )
+    return result
+
+
+def _files(out_dir: Path, meeting_id: str) -> _Files:
+    files = _index(out_dir).get(meeting_id)
+    if files is None:
+        raise MeetingNotFound(f"Reunião não encontrada: {meeting_id!r}. Use listar_reunioes para ver os ids.")
+    return files
+
+
+def read_summary(out_dir: Path, meeting_id: str) -> str:
+    files = _files(out_dir, meeting_id)
+    if files.summary is None:
+        raise MeetingNotFound(f"A reunião {meeting_id!r} ainda não tem resumo; leia a transcrição.")
+    return files.summary.read_text(encoding="utf-8")
+
+
+def read_transcript(out_dir: Path, meeting_id: str) -> str:
+    files = _files(out_dir, meeting_id)
+    if files.transcript is None:
+        raise MeetingNotFound(f"A reunião {meeting_id!r} não tem transcrição salva.")
+    return files.transcript.read_text(encoding="utf-8")
+
+
+def search(out_dir: Path, term: str, limit: int = 50) -> list[dict[str, str]]:
+    """Falas das transcrições que contêm o termo (sem diferenciar maiúsculas e acentos)."""
+    needle = normalize(term)
+    if not needle:
+        return []
+    hits: list[dict[str, str]] = []
+    for meeting_id, files in sorted(_index(out_dir).items(), reverse=True):
+        if files.transcript is None:
+            continue
+        for line in files.transcript.read_text(encoding="utf-8").splitlines():
+            if line.startswith("[") and needle in normalize(line):
+                hits.append({"reuniao_id": meeting_id, "fala": line})
+                if len(hits) >= limit:
+                    return hits
+    return hits
+````
+
+- [ ] **Step 4: Rodar os testes e confirmar que passam**
+
+Run: `pytest tests/test_library.py -v`
+Expected: PASS — 5 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/meet_notes/library.py tests/test_library.py
+git commit -m "feat: leitura e busca das reuniões salvas"
+```
+
+---
+
+### Task 11: Servidor MCP "reunioes"
+
+**Files:**
+- Create: `src/meet_notes/mcp_server.py`
+- Test: `tests/test_mcp_server.py`
+
+**Interfaces:**
+- Consumes: `library` (Task 10); `default_config_path`, `load_config` (Task 1). SDK MCP 2.x: `from mcp.server import MCPServer`, `from mcp.server.mcpserver.exceptions import ToolError`, `from mcp.types import ToolAnnotations` (campos em snake_case: `read_only_hint`...). Em processo, `await server.call_tool(...)` devolve `CallToolResult` (com `.content` e `.structured_content`) e propaga `ToolError`; pelo stdio, o erro chega ao cliente como resultado com `is_error=True`.
+- Produces:
+  - `mcp_server.create_server(out_dir: Path) -> MCPServer` com as ferramentas `listar_reunioes(limite=20)`, `ler_resumo(reuniao_id)`, `ler_transcricao(reuniao_id)`, `buscar(termo, limite=50)`
+  - `mcp_server.main()` (comando `meet-notes-mcp`, ou `python -m meet_notes.mcp_server`), transporte stdio
+
+- [ ] **Step 1: Escrever o teste que falha** em `tests/test_mcp_server.py`
+
+````python
+import asyncio
+
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from meet_notes.mcp_server import create_server
+
+ID = "2026-12-14 14h00 - Orçamento"
+
+
+@pytest.fixture
+def server(tmp_path):
+    (tmp_path / f"{ID}.md").write_text("# Reunião: Orçamento\nresumo", encoding="utf-8")
+    (tmp_path / f"{ID} - transcrição.md").write_text("[00:01] Outros: O orçamento é 50 mil.", encoding="utf-8")
+    return create_server(tmp_path)
+
+
+def _call(server, name, args):
+    return asyncio.run(server.call_tool(name, args))
+
+
+def test_exposes_four_read_only_tools(server):
+    tools = asyncio.run(server.list_tools())
+    assert sorted(t.name for t in tools) == ["buscar", "ler_resumo", "ler_transcricao", "listar_reunioes"]
+    assert all(t.annotations.read_only_hint for t in tools)
+
+
+def test_listar_reunioes(server):
+    result = _call(server, "listar_reunioes", {})
+    assert result.structured_content == {
+        "result": [{"id": ID, "date": "14/12/2026 14h00", "title": "Orçamento", "has_summary": True}]
+    }
+
+
+def test_ler_resumo_e_transcricao(server):
+    assert _call(server, "ler_resumo", {"reuniao_id": ID}).content[0].text == "# Reunião: Orçamento\nresumo"
+    assert "50 mil" in _call(server, "ler_transcricao", {"reuniao_id": ID}).content[0].text
+
+
+def test_unknown_meeting_is_a_tool_error(server):
+    with pytest.raises(ToolError, match="não encontrada"):
+        _call(server, "ler_resumo", {"reuniao_id": "x"})
+
+
+def test_buscar(server):
+    result = _call(server, "buscar", {"termo": "ORCAMENTO"})
+    assert result.structured_content == {
+        "result": [{"reuniao_id": ID, "fala": "[00:01] Outros: O orçamento é 50 mil."}]
+    }
+````
+
+- [ ] **Step 2: Rodar o teste e confirmar que falha**
+
+Run: `pytest tests/test_mcp_server.py -v`
+Expected: FAIL — `ModuleNotFoundError: No module named 'meet_notes.mcp_server'`.
+
+- [ ] **Step 3: Implementar** `src/meet_notes/mcp_server.py`
+
+````python
+"""Servidor MCP "reunioes" (stdio): deixa o Claude Desktop ou o Claude Code ler as reuniões salvas.
+
+Só leitura. Rodar com: python -m meet_notes.mcp_server (ou o comando meet-notes-mcp).
+Num servidor stdio, nada pode ir para o stdout: o log vai para o stderr.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import asdict
+from pathlib import Path
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from meet_notes import library
+from meet_notes.config import default_config_path, load_config
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+
+INSTRUCTIONS = (
+    "Reuniões gravadas pelo Anotador de reuniões do usuário. Cada reunião tem um id no formato "
+    "'AAAA-MM-DD HHhMM - Título'. Use listar_reunioes para achar o id, depois ler_resumo ou "
+    "ler_transcricao. Na transcrição, 'Você' é o usuário e 'Outros' são os demais participantes. "
+    "Use buscar para encontrar um assunto em todas as reuniões."
+)
+
+
+def create_server(out_dir: Path) -> MCPServer:
+    mcp = MCPServer("reunioes", instructions=INSTRUCTIONS)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def listar_reunioes(limite: int = 20) -> list[dict]:
+        """Lista as reuniões salvas, das mais recentes para as mais antigas, com id, data, título e se já têm resumo."""
+        return [asdict(m) for m in library.list_meetings(out_dir, limite)]
+
+    @mcp.tool(annotations=READ_ONLY)
+    def ler_resumo(reuniao_id: str) -> str:
+        """Devolve o resumo (Markdown) de uma reunião, pelo id de listar_reunioes."""
+        try:
+            return library.read_summary(out_dir, reuniao_id)
+        except library.MeetingNotFound as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=READ_ONLY)
+    def ler_transcricao(reuniao_id: str) -> str:
+        """Devolve a transcrição completa de uma reunião, com horário e quem falou (Você/Outros)."""
+        try:
+            return library.read_transcript(out_dir, reuniao_id)
+        except library.MeetingNotFound as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=READ_ONLY)
+    def buscar(termo: str, limite: int = 50) -> list[dict]:
+        """Procura um termo em todas as transcrições (sem diferenciar maiúsculas e acentos) e devolve as falas encontradas."""
+        return library.search(out_dir, termo, limite)
+
+    return mcp
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)  # stderr
+    config = load_config(default_config_path())
+    create_server(config.output_dir).run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()
+````
+
+- [ ] **Step 4: Rodar os testes e confirmar que passam**
+
+Run: `pytest tests/test_mcp_server.py -v`
+Expected: PASS — 5 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/meet_notes/mcp_server.py tests/test_mcp_server.py
+git commit -m "feat: servidor MCP somente leitura para as reuniões"
+```
+
+---
+
+### Task 12: Integração com o Windows, ponto de entrada e documentação
 
 Estes módulos dependem de bibliotecas que só existem no Windows (WASAPI, bandeja, notificações). Não há teste unitário para eles; a verificação é o teste de integração e o checklist manual no notebook.
 
@@ -2554,7 +2970,7 @@ Estes módulos dependem de bibliotecas que só existem no Windows (WASAPI, bande
 - Create: `config.example.toml`
 
 **Interfaces:**
-- Consumes: tudo das Tasks 1–9. Em especial `recorder.DeviceInfo`, `KIND_OTHERS` (Task 8), `Controller` (Task 9), `build_summarizer` (Task 5), `Transcriber` (Task 6), `Pipeline` (Task 7).
+- Consumes: tudo das Tasks 1–11. Em especial `recorder.DeviceInfo`, `KIND_OTHERS` (Task 8), `Controller` (Task 9), `ClaudeCodeSummarizer` (Task 5), `default_claude_work_dir` (Task 1), `Transcriber` (Task 6), `Pipeline` (Task 7).
 - Produces:
   - `audio_backend_win.WindowsAudioBackend` (implementa `AudioBackend`; "Outros" = loopback do alto-falante padrão, "Você" = microfone padrão; captura a 48 kHz e mistura os canais)
   - `windows_ui.ToastNotifier` (implementa `Notifier`), `windows_ui.ask_title(timeout_s=60) -> str | None`, `windows_ui.run_tray(config, controller) -> None`
@@ -2827,7 +3243,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from meet_notes.config import default_config_path, load_config
+from meet_notes.config import default_claude_work_dir, default_config_path, load_config
 
 
 def setup_logging(log_dir: Path) -> None:
@@ -2850,12 +3266,12 @@ def main() -> None:
     from meet_notes.controller import Controller
     from meet_notes.pipeline import Pipeline
     from meet_notes.recorder import Recorder
-    from meet_notes.summarizer import build_summarizer
+    from meet_notes.summarizer import ClaudeCodeSummarizer
     from meet_notes.transcriber import Transcriber
     from meet_notes.windows_ui import ToastNotifier, ask_title, run_tray
 
     notifier = ToastNotifier()
-    summarizer = build_summarizer(config.claude_model)
+    summarizer = ClaudeCodeSummarizer(config.claude_model, default_claude_work_dir())
     transcriber = Transcriber(
         config.whisper_model,
         config.whisper_fallback_model,
@@ -2870,10 +3286,10 @@ def main() -> None:
         ask_title=ask_title,
     )
 
-    if summarizer is None:
+    if not summarizer.is_available():
         notifier.error(
-            "Claude não configurado",
-            "Rode 'ant auth login' ou defina ANTHROPIC_API_KEY. A gravação funciona; o resumo fica pendente.",
+            "Claude Code não encontrado",
+            "Instale o Claude Code e faça login (veja o README). A gravação funciona; o resumo fica pendente.",
         )
     pending = controller.pending()
     if pending:
@@ -2906,8 +3322,8 @@ modelo_whisper_reserva = "small"
 # "auto" detecta o idioma; use "pt" para forçar português
 idioma = "auto"
 
-# Modelo do Claude usado no resumo
-modelo_claude = "claude-opus-5-5"
+# Modelo do Claude Code usado no resumo (apelido como "opus" ou "sonnet", ou nome completo)
+modelo_claude = "opus"
 
 # true = guarda os .wav em Reuniões\audio depois do resumo
 manter_audio = false
@@ -2919,8 +3335,12 @@ manter_audio = false
 # Anotador de reuniões (meet-notes)
 
 App para Windows que grava o áudio de uma reunião (por exemplo, no Roam pelo navegador),
-transcreve no próprio PC com o Whisper e gera um resumo com o Claude. O áudio nunca sai
-do computador: só o texto da transcrição vai para a API do Claude.
+transcreve no próprio PC com o Whisper e gera um resumo com o Claude Code instalado no PC,
+usando a sua assinatura do Claude (sem chave de API). O áudio nunca sai do computador:
+só o texto da transcrição vai para o Claude.
+
+Um servidor MCP ("reunioes") deixa o Claude Desktop e o Claude Code lerem e pesquisarem
+as reuniões salvas, para você perguntar coisas como "o que ficou decidido sobre o orçamento?".
 
 ## Aviso aos participantes
 
@@ -2932,6 +3352,7 @@ no tratamento de dados pessoais, e a gravação envolve a voz de outras pessoas.
 - Windows 10 ou 11
 - Python 3.12 (python.org, marque "Add python.exe to PATH")
 - Placa NVIDIA com driver atualizado (opcional; sem ela, a transcrição roda na CPU, mais devagar)
+- Claude Code instalado e com login feito (precisa de uma assinatura do Claude que inclua o Claude Code)
 - **Fone de ouvido** durante a reunião. Com caixas de som, o microfone capta a voz dos outros
   e o app precisa descartar o eco.
 
@@ -2945,21 +3366,49 @@ py -3.12 -m venv .venv
 pip install -e ".[gpu]"
 ```
 
-## Credenciais do Claude
+## Claude Code (para os resumos)
 
-Opção 1 (recomendada): instale o CLI `ant` e faça login pelo navegador:
+1. Instale o Claude Code (instruções em code.claude.com/docs). No PowerShell:
 
-```powershell
-ant auth login
+   ```powershell
+   irm https://claude.ai/install.ps1 | iex
+   ```
+
+2. Rode `claude` uma vez no terminal e faça login com a sua conta do Claude.
+3. Confira com `claude --version`.
+
+O app chama `claude -p` sem ferramentas e sem MCP, numa pasta vazia
+(`%LOCALAPPDATA%\meet-notes\claude-cwd`). Os resumos contam no limite de uso da sua
+assinatura. Sem o Claude Code, o app grava e transcreve normalmente, e o resumo fica
+pendente.
+
+## Servidor MCP "reunioes" (para conversar sobre as reuniões)
+
+Ele só lê a pasta `Reuniões`; não grava nem apaga nada. Ferramentas: `listar_reunioes`,
+`ler_resumo`, `ler_transcricao` e `buscar`.
+
+**Claude Desktop:** abra `%AppData%\Claude\claude_desktop_config.json` (crie se não existir),
+acrescente o trecho abaixo com o caminho da sua pasta e reinicie o Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "reunioes": {
+      "command": "C:\\Users\\SEU_USUARIO\\meet\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "meet_notes.mcp_server"]
+    }
+  }
+}
 ```
 
-Opção 2: crie uma chave em console.anthropic.com e defina a variável de ambiente:
+**Claude Code:**
 
 ```powershell
-setx ANTHROPIC_API_KEY "sua-chave"
+claude mcp add --scope user reunioes -- C:\Users\SEU_USUARIO\meet\.venv\Scripts\python.exe -m meet_notes.mcp_server
 ```
 
-Sem credenciais, o app grava e transcreve normalmente, e o resumo fica pendente.
+Depois é só pedir, por exemplo: "liste minhas últimas reuniões" ou "busque nas reuniões o
+que foi falado sobre o contrato".
 
 ## Uso
 
@@ -2985,8 +3434,8 @@ Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste.
 
 ## Quando algo dá errado
 
-- **Resumo pendente** (sem internet, erro da API): a transcrição já está salva. Clique no
-  ícone → "Reprocessar reuniões pendentes".
+- **Resumo pendente** (sem internet, Claude Code sem login ou limite de uso atingido): a
+  transcrição já está salva. Clique no ícone → "Reprocessar reuniões pendentes".
 - **App fechou no meio da reunião**: o áudio até aquele ponto fica guardado. Ao abrir o app de
   novo, ele avisa e oferece o reprocessamento.
 - **Log técnico**: `Documentos\Reuniões\.logs\app.log` (não contém o conteúdo das reuniões).
@@ -3008,12 +3457,14 @@ pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 - [ ] Fechar o app à força (Gerenciador de Tarefas) durante a gravação: ao reabrir, aviso de
       reunião pendente; o reprocessamento gera o resumo.
 - [ ] Reunião de menos de 1 minuto de fala: só a transcrição, aviso "Nada relevante gravado".
+- [ ] Claude Desktop com o MCP configurado: "liste minhas reuniões" mostra a reunião de teste e
+      "busque 'orçamento' nas reuniões" encontra a fala.
 ````
 
 - [ ] **Step 7: Rodar a suíte completa e a verificação estática**
 
 Run: `pytest -v`
-Expected: PASS — 69 passed, e `tests/test_integration.py` aparece como skipped/deselected.
+Expected: PASS — 79 passed, e `tests/test_integration.py` aparece como skipped/deselected.
 
 Run: `python -m py_compile src/meet_notes/audio_backend_win.py src/meet_notes/windows_ui.py src/meet_notes/__main__.py`
 Expected: sem saída (os três arquivos compilam).
@@ -3024,6 +3475,11 @@ Run: `pytest -m integration -v`
 Expected: PASS — 1 passed. Na primeira vez ele baixa o modelo `tiny` do Whisper (~75 MB).
 
 - [ ] **Step 9 (no Windows): Smoke test do app**
+
+Antes: instalar o Claude Code e fazer login (seção "Claude Code" do README). Conferir que o resumo funciona fora do app:
+
+Run: `echo "[00:01] Outros: Você manda o relatório na sexta?" | claude -p "Resuma em uma frase." --tools ""`
+Expected: uma frase de resumo, sem erro de login.
 
 Run: `.venv\Scripts\python -m meet_notes`
 Expected: ícone cinza na bandeja. `Ctrl+Alt+R` deixa o ícone vermelho e mostra "Gravando…"; tocar um vídeo com fala por 2 minutos e apertar `Ctrl+Alt+R` de novo; a janela de título aparece; alguns minutos depois, a notificação "Resumo pronto" abre o `.md` em `Documentos\Reuniões`.
