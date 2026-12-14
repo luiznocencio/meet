@@ -24,7 +24,7 @@ O Roam tem transcrição e resumo próprios (Magic Minutes) e uma API (webhook `
 | Captura | App desktop em Python que grava o áudio do sistema (WASAPI loopback) e o microfone em **trilhas separadas** |
 | Momento | Só depois da reunião (sem tempo real) |
 | Transcrição | Local, com faster-whisper `large-v3-turbo` na GPU (CUDA, `float16`) |
-| Resumo | API do Claude, enviando só texto. Modelo configurável, padrão `claude-sonnet-5-5` |
+| Resumo | API do Claude, enviando só texto. Modelo configurável, padrão `claude-opus-5-5`, com fallback automático do servidor em caso de recusa |
 | Saída | Arquivos `.md` numa pasta local `Reuniões/` |
 | Idioma | Português, com detecção automática para trechos em outro idioma |
 | Áudio bruto | Apagado depois do sucesso, por padrão. Dá para manter via configuração |
@@ -35,16 +35,19 @@ Um único programa Python 3.11+ para Windows, dividido em módulos com responsab
 
 | Módulo | Responsabilidade | Entrada → Saída |
 |---|---|---|
-| `tray_app` | Ícone na bandeja (Iniciar, Parar, Abrir pasta, Reprocessar resumo, Sair), atalho global (padrão `Ctrl+Alt+R`, alterna iniciar e parar), notificações, diálogo de título opcional | Eventos do usuário → chamadas ao `pipeline` |
-| `recorder` | Grava duas trilhas em paralelo, escrevendo em disco enquanto grava: `outros.wav` (loopback da saída padrão) e `voce.wav` (microfone padrão), 16 kHz, mono, 16 bits | `start(dir)` / `stop()` → dois caminhos de `.wav` |
+| `windows_ui` | Ícone na bandeja (Iniciar/Parar, Abrir pasta, Reprocessar reuniões pendentes, Sair), atalho global (padrão `Ctrl+Alt+R`, alterna iniciar e parar), notificações, diálogo de título opcional | Eventos do usuário → chamadas ao `controller` |
+| `controller` | Lógica do app sem interface: iniciar e parar a gravação, pedir o título, processar em segundo plano (uma reunião por vez), listar e reprocessar pendências | `toggle()`, `process_pending()` → chamadas ao `recorder` e ao `pipeline` |
+| `recorder` | Grava duas trilhas em paralelo, escrevendo em disco enquanto grava: `outros.wav` (loopback da saída padrão) e `voce.wav` (microfone padrão), 16 kHz, mono, 16 bits. A captura vem de um backend injetável | `start(dir)` / `stop()` → dois arquivos `.wav` |
+| `audio_backend_win` | Backend de captura no Windows (WASAPI): dispositivo padrão de cada trilha e leitura das amostras | tipo da trilha → amostras de áudio |
 | `transcriber` | Transcreve uma trilha com faster-whisper e filtro VAD. Se não houver CUDA ou faltar memória, passa a usar CPU `int8` com modelo `small` | caminho `.wav` → lista de `Segment(start, end, text)` |
 | `merger` | Junta as trilhas em ordem cronológica com o rótulo de quem falou e remove ecos (§3.1) | `segmentos_voce`, `segmentos_outros` → lista de `Utterance(start, speaker, text)` |
 | `summarizer` | Monta o prompt (§4), chama a API do Claude com retentativas e devolve o Markdown das seções e o título sugerido | transcrição em texto + metadados → `Summary(title, markdown)` |
 | `writer` | Gera nomes de arquivo seguros e grava o resumo e a transcrição | `Summary`, `Utterance[]`, metadados → caminhos dos arquivos |
-| `pipeline` | Orquestra transcrever → juntar → resumir → gravar → limpar, e faz a recuperação de sessões pendentes (§5) | diretório da sessão → resultado (sucesso ou falha parcial) |
-| `config` | Lê `config.toml` (pasta de saída, atalho, modelo do Whisper, modelo do Claude, idioma, `manter_audio`). A chave de API vem da variável de ambiente `ANTHROPIC_API_KEY` | arquivo → objeto `Config` |
+| `session` | Layout da pasta da sessão, lista de sessões pendentes e cache da transcrição (para reprocessar sem transcrever de novo) | diretório da sessão ↔ `SessionMeta`, `Utterance[]` |
+| `pipeline` | Orquestra transcrever → juntar → resumir → gravar → limpar (§5) | diretório da sessão → resultado (sucesso, resumo pendente ou sem fala) |
+| `config` | Lê `config.toml` (pasta de saída, atalho, modelo do Whisper, modelo do Claude, idioma, `manter_audio`). As credenciais do Claude vêm de `ant auth login` ou da variável `ANTHROPIC_API_KEY`, nunca do arquivo | arquivo → objeto `Config` |
 
-**Bibliotecas previstas:** `PyAudioWPatch` (loopback WASAPI e microfone), `faster-whisper`, `anthropic`, `pystray` + `Pillow` (bandeja), `keyboard` (atalho global), `tkinter` (diálogo de título), `win11toast` (notificações), `tomllib` (configuração).
+**Bibliotecas previstas:** `soundcard` (loopback WASAPI e microfone; detecta a troca do dispositivo padrão e devolve silêncio quando nada toca), `soxr` (conversão para 16 kHz), `faster-whisper` (com `av>=14,<17`; o `av` 17+ é incompatível), `anthropic`, `pystray` + `Pillow` (bandeja), `keyboard` (atalho global), `tkinter` (diálogo de título), `win11toast` (notificações), `tomllib` (configuração).
 
 ### 3.1 Remoção de eco (`merger`)
 
@@ -117,10 +120,10 @@ Princípio: o áudio só é apagado depois que o resumo for gravado com sucesso.
 | Nenhum dispositivo disponível ao iniciar | Notificação de erro e nada é gravado |
 | Só uma trilha disponível | Avisa e grava só a disponível. O resumo informa "gravação parcial" |
 | Dispositivo padrão muda durante a gravação | Reabre o stream no novo dispositivo e continua no mesmo arquivo, preenchendo o intervalo com silêncio para manter a linha do tempo. Registra no log |
-| App fecha ou PC trava durante a gravação | Os `.wav` ficam em `.em-andamento/`. Na inicialização, o app detecta a sessão e oferece "Processar reunião pendente" |
+| App fecha ou PC trava durante a gravação | Os `.wav` ficam em `.em-andamento/`. Na inicialização, o app detecta a sessão e oferece "Reprocessar reuniões pendentes" no menu |
 | Sem CUDA ou sem memória na GPU | Passa a usar CPU com o modelo `small` e avisa que vai demorar mais |
-| Falha na API do Claude ou sem internet | 3 tentativas com espera crescente (5 s, 20 s, 60 s). Se todas falharem, grava a transcrição, mantém a sessão e habilita "Reprocessar resumo" no menu |
-| Falta `ANTHROPIC_API_KEY` | Avisa ao iniciar o app. A gravação e a transcrição funcionam, e o resumo fica pendente |
+| Falha na API do Claude ou sem internet | 1 chamada inicial + até 3 retentativas com espera crescente (5 s, 20 s, 60 s), só para falhas temporárias (conexão, 429, 5xx, JSON inválido). Erros definitivos (ex.: 401) e recusas falham na hora. Se falhar, grava a transcrição, mantém a sessão e habilita "Reprocessar reuniões pendentes" no menu |
+| Sem credenciais do Claude | Avisa ao iniciar o app. A gravação e a transcrição funcionam, e o resumo fica pendente |
 | Menos de 60 s de fala detectada no total | Não chama a API. Grava a transcrição e avisa "nada relevante gravado" |
 
 **Log:** `Reuniões/.logs/app.log`, com rotação. Só registra eventos técnicos, sem conteúdo da reunião.
@@ -134,7 +137,7 @@ Princípio: o áudio só é apagado depois que o resumo for gravado com sucesso.
   - `config`: valores padrão e falta de chave.
   - `pipeline`: recuperação de sessão pendente, apagar ou manter o áudio, caminho de reunião curta.
 - **Integração:** um `.wav` de exemplo de ~30 s com duas vozes passa por transcrição real (modelo `tiny`, CPU) → junção → resumo simulado → arquivos gravados.
-- **Manual no Dell G15** (checklist no README): chamada de teste no Roam com fone; outra sem fone (verificar a remoção de eco); desconectar o fone no meio; desligar o Wi-Fi antes de parar (verificar "Reprocessar resumo"); fechar o app à força durante a gravação (verificar a recuperação).
+- **Manual no Dell G15** (checklist no README): chamada de teste no Roam com fone; outra sem fone (verificar a remoção de eco); desconectar o fone no meio; desligar o Wi-Fi antes de parar (verificar "Reprocessar reuniões pendentes"); fechar o app à força durante a gravação (verificar a recuperação).
 
 ## 7. Fora do escopo
 
