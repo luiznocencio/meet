@@ -1,0 +1,22 @@
+# Copie para %APPDATA%\meet-notes\config.toml e ajuste o que quiser.
+# Todas as chaves são opcionais: sem o arquivo, valem os valores abaixo.
+
+# Onde salvar resumos e transcrições (padrão: Documentos\Reuniões)
+# Use barras normais (ou aspas simples) e evite pastas sincronizadas pelo OneDrive.
+# pasta_saida = "C:/Users/SEU_USUARIO/Documents/Reuniões"
+
+# Atalho global para iniciar/parar a gravação
+atalho = "ctrl+alt+r"
+
+# Modelo do Whisper na GPU e modelo de reserva na CPU
+modelo_whisper = "large-v3-turbo"
+modelo_whisper_reserva = "small"
+
+# "auto" detecta o idioma; use "pt" para forçar português
+idioma = "auto"
+
+# Modelo do Claude Code usado no resumo (apelido como "opus" ou "sonnet", ou nome completo)
+modelo_claude = "opus"
+
+# true = guarda os .wav em Reuniões\audio depois do resumo
+manter_audio = false
