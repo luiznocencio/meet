@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meet-notes"
+version = "0.1.0"
+description = "Grava reuniões no Windows, transcreve localmente e gera resumo com o Claude Code"
+requires-python = ">=3.11"
+dependencies = [
+    "faster-whisper>=1.2",
+    "av>=14,<17",  # av 17+ quebra o faster-whisper 1.2 (metadata_errors)
+    "numpy>=1.26",
+    "soxr>=0.5",
+    "Pillow>=10",
+    "mcp>=2.3",
+    "soundcard>=0.4.6; sys_platform == 'win32'",
+    "pystray>=0.19; sys_platform == 'win32'",
+    "keyboard>=0.13; sys_platform == 'win32'",
+    "win11toast>=0.35; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+gpu = [
+    "nvidia-cublas-cu12; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9,<10; sys_platform == 'win32'",
+]
+dev = ["pytest>=8", "pyttsx3>=2.98; sys_platform == 'win32'"]
+
+[project.scripts]
+meet-notes = "meet_notes.__main__:main"
+meet-notes-mcp = "meet_notes.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: testes que rodam o Whisper de verdade (lentos)"]
+addopts = "-m 'not integration'"
