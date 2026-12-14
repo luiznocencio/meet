@@ -53,3 +53,11 @@ def load_config(path: Path) -> Config:
         claude_model=data.get("modelo_claude", Config.claude_model),
         keep_audio=bool(data.get("manter_audio", False)),
     )
+
+
+def load_config_or_default(path: Path) -> tuple[Config, str | None]:
+    """Como load_config, mas um arquivo inválido não derruba o app: usa os padrões e devolve o erro."""
+    try:
+        return load_config(path), None
+    except (ValueError, TypeError) as exc:  # TOMLDecodeError e UnicodeDecodeError são ValueError
+        return Config(output_dir=default_output_dir()), f"{path}: {exc}"

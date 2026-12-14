@@ -90,7 +90,7 @@ Os comandos `pytest` abaixo assumem o ambiente ativado.
   - `models.Summary(title: str, markdown: str)` (frozen)
   - `models.SessionMeta(started_at: datetime, ended_at: datetime | None = None, title: str | None = None, partial: bool = False, transcript_file: str | None = None)` com `save(path: Path) -> None` e `SessionMeta.load(path: Path) -> SessionMeta`
   - `config.Config(output_dir: Path, hotkey="ctrl+alt+r", whisper_model="large-v3-turbo", whisper_fallback_model="small", language: str | None = None, claude_model="opus", keep_audio=False)` (frozen)
-  - `config.load_config(path: Path) -> Config`, `config.default_config_path(env=os.environ) -> Path`, `config.default_claude_work_dir(env=os.environ) -> Path`, `config.default_output_dir() -> Path`
+  - `config.load_config(path: Path) -> Config`, `config.load_config_or_default(path: Path) -> tuple[Config, str | None]` (arquivo inválido → padrões + mensagem de erro), `config.default_config_path(env=os.environ) -> Path`, `config.default_claude_work_dir(env=os.environ) -> Path`, `config.default_output_dir() -> Path`
 
 - [ ] **Step 1: Criar `pyproject.toml`, `.gitignore` e `src/meet_notes/__init__.py` (vazio)**
 
@@ -157,6 +157,7 @@ from meet_notes.config import (
     default_config_path,
     default_output_dir,
     load_config,
+    load_config_or_default,
 )
 
 
@@ -194,6 +195,19 @@ def test_load_config_accepts_utf8_bom(tmp_path):
     path = tmp_path / "config.toml"
     path.write_bytes('\ufeffpasta_saida = "D:/Reuniões"\n'.encode("utf-8"))
     assert load_config(path).output_dir == Path("D:/Reuniões")
+
+
+def test_load_config_or_default_survives_invalid_file(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('pasta_saida = "D:\\Reuniões"\n', encoding="utf-8")  # barra invertida em aspas duplas
+    cfg, error = load_config_or_default(path)
+    assert cfg == Config(output_dir=default_output_dir())
+    assert error is not None and str(path) in error
+
+
+def test_load_config_or_default_without_error(tmp_path):
+    cfg, error = load_config_or_default(tmp_path / "nao-existe.toml")
+    assert error is None and cfg.hotkey == "ctrl+alt+r"
 
 
 def test_default_config_path_uses_appdata():
@@ -349,12 +363,20 @@ def load_config(path: Path) -> Config:
         claude_model=data.get("modelo_claude", Config.claude_model),
         keep_audio=bool(data.get("manter_audio", False)),
     )
+
+
+def load_config_or_default(path: Path) -> tuple[Config, str | None]:
+    """Como load_config, mas um arquivo inválido não derruba o app: usa os padrões e devolve o erro."""
+    try:
+        return load_config(path), None
+    except (ValueError, TypeError) as exc:  # TOMLDecodeError e UnicodeDecodeError são ValueError
+        return Config(output_dir=default_output_dir()), f"{path}: {exc}"
 ````
 
 - [ ] **Step 6: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_config.py -v`
-Expected: PASS — 6 passed.
+Expected: PASS — 8 passed.
 
 - [ ] **Step 7: Commit**
 
@@ -3264,7 +3286,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from meet_notes.config import default_claude_work_dir, default_config_path, load_config
+from meet_notes.config import default_claude_work_dir, default_config_path, load_config_or_default
 
 
 def setup_logging(log_dir: Path) -> None:
@@ -3278,7 +3300,7 @@ def setup_logging(log_dir: Path) -> None:
 
 
 def main() -> None:
-    config = load_config(default_config_path())
+    config, config_error = load_config_or_default(default_config_path())
     config.output_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(config.output_dir / ".logs")
 
@@ -3292,6 +3314,12 @@ def main() -> None:
     from meet_notes.windows_ui import ToastNotifier, ask_title, run_tray
 
     notifier = ToastNotifier()
+    if config_error:
+        logging.getLogger(__name__).error("config.toml inválido: %s", config_error)
+        notifier.error(
+            "config.toml inválido",
+            "Usando as configurações padrão. Corrija o arquivo (veja o README) e reabra o app.",
+        )
     summarizer = ClaudeCodeSummarizer(config.claude_model, default_claude_work_dir())
     transcriber = Transcriber(
         config.whisper_model,
@@ -3331,6 +3359,7 @@ if __name__ == "__main__":
 # Todas as chaves são opcionais: sem o arquivo, valem os valores abaixo.
 
 # Onde salvar resumos e transcrições (padrão: Documentos\Reuniões)
+# Use barras normais (ou aspas simples) e evite pastas sincronizadas pelo OneDrive.
 # pasta_saida = "C:/Users/SEU_USUARIO/Documents/Reuniões"
 
 # Atalho global para iniciar/parar a gravação
@@ -3453,6 +3482,12 @@ na pasta `shell:startup`.
 
 Copie `config.example.toml` para `%APPDATA%\meet-notes\config.toml` e ajuste.
 
+- Caminhos do Windows: use barras normais (`"D:/Reuniões"`) ou aspas simples (`'D:\Reuniões'`).
+  Com aspas duplas, a barra invertida torna o arquivo inválido; nesse caso o app avisa e usa os
+  valores padrão.
+- Não aponte `pasta_saida` para uma pasta sincronizada pelo OneDrive (ou similar): o áudio da
+  reunião em andamento fica em `.em-andamento\` e subiria para a nuvem.
+
 ## Quando algo dá errado
 
 - **Resumo pendente** (sem internet, Claude Code sem login ou limite de uso atingido): a
@@ -3473,6 +3508,8 @@ pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 
 - [ ] Chamada de teste no Roam **com fone**: resumo com falas de "Você" e "Outros" separadas.
 - [ ] Chamada **sem fone** (caixas de som): falas dos outros não aparecem duplicadas como "Você".
+      (Alguns ecos podem escapar quando o Whisper corta a frase de jeitos diferentes nas duas
+      trilhas; por isso o fone é o recomendado.)
 - [ ] Desconectar o fone no meio: a gravação continua e a transcrição não tem buraco de tempo.
 - [ ] Desligar o Wi-Fi antes de parar: notificação "Resumo pendente"; religar e usar "Reprocessar".
 - [ ] Fechar o app à força (Gerenciador de Tarefas) durante a gravação: ao reabrir, aviso de
@@ -3485,7 +3522,7 @@ pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 - [ ] **Step 7: Rodar a suíte completa e a verificação estática**
 
 Run: `pytest -v`
-Expected: PASS — 81 passed, e `tests/test_integration.py` aparece como skipped/deselected.
+Expected: PASS — 83 passed, e `tests/test_integration.py` aparece como skipped/deselected.
 
 Run: `python -m py_compile src/meet_notes/audio_backend_win.py src/meet_notes/windows_ui.py src/meet_notes/__main__.py`
 Expected: sem saída (os três arquivos compilam).
