@@ -40,8 +40,8 @@ def load_config(path: Path) -> Config:
     """Lê o arquivo; se não existir, usa os valores padrão."""
     data: dict = {}
     if path.exists():
-        with path.open("rb") as f:
-            data = tomllib.load(f)
+        # utf-8-sig: aceita o BOM que o Bloco de Notas e o PowerShell 5.1 gravam.
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
 
     idioma = data.get("idioma", "auto")
     return Config(

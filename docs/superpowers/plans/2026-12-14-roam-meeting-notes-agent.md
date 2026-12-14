@@ -190,6 +190,12 @@ def test_reads_all_keys(tmp_path):
     assert cfg.keep_audio is True
 
 
+def test_load_config_accepts_utf8_bom(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_bytes('\ufeffpasta_saida = "D:/Reuniões"\n'.encode("utf-8"))
+    assert load_config(path).output_dir == Path("D:/Reuniões")
+
+
 def test_default_config_path_uses_appdata():
     assert default_config_path({"APPDATA": "C:/Users/x/AppData/Roaming"}) == Path(
         "C:/Users/x/AppData/Roaming/meet-notes/config.toml"
@@ -330,8 +336,8 @@ def load_config(path: Path) -> Config:
     """Lê o arquivo; se não existir, usa os valores padrão."""
     data: dict = {}
     if path.exists():
-        with path.open("rb") as f:
-            data = tomllib.load(f)
+        # utf-8-sig: aceita o BOM que o Bloco de Notas e o PowerShell 5.1 gravam.
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
 
     idioma = data.get("idioma", "auto")
     return Config(
@@ -348,7 +354,7 @@ def load_config(path: Path) -> Config:
 - [ ] **Step 6: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_config.py -v`
-Expected: PASS — 5 passed.
+Expected: PASS — 6 passed.
 
 - [ ] **Step 7: Commit**
 
@@ -421,6 +427,20 @@ def test_echo_same_text_same_time_is_removed():
     ]
 
 
+def test_long_echo_with_small_differences_is_removed():
+    others = [Segment(20.0, 40.0, (
+        "Então pessoal, o fornecedor avisou que a entrega do material vai atrasar pelo menos duas semanas, "
+        "então a gente combinou de renegociar o prazo com o cliente e apresentar a nova data na reunião "
+        "de quinta-feira, junto com o orçamento revisado."
+    ))]
+    mine = Segment(20.5, 40.3, (
+        "entao pessoal o fornecedor avisou que a entrega do material vai atrasar pelo menos aí semanas "
+        "entao a gente combinou que renegociar o prazo com o cliente que entao a nova data na reuniao "
+        "de quinta feira junto com o orcamento revisado"
+    ))
+    assert is_echo(mine, others)
+
+
 def test_same_text_far_in_time_is_not_echo():
     others = [Segment(10.0, 12.0, "Concordo com isso.")]
     mine = Segment(60.0, 62.0, "Concordo com isso.")
@@ -491,7 +511,8 @@ def is_echo(mine: Segment, others: list[Segment]) -> bool:
         )
         if not overlaps:
             continue
-        ratio = SequenceMatcher(None, mine_norm, normalize(other.text)).ratio()
+        # autojunk=False: com 200+ caracteres, o autojunk ignora letras comuns e derruba a similaridade.
+        ratio = SequenceMatcher(None, mine_norm, normalize(other.text), autojunk=False).ratio()
         if ratio >= ECHO_SIMILARITY:
             return True
     return False
@@ -530,7 +551,7 @@ def to_transcript_text(utterances: list[Utterance]) -> str:
 - [ ] **Step 4: Rodar os testes e confirmar que passam**
 
 Run: `pytest tests/test_merger.py -v`
-Expected: PASS — 10 passed.
+Expected: PASS — 11 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -3464,7 +3485,7 @@ pytest -m integration     # Whisper de verdade + vozes sintetizadas (Windows)
 - [ ] **Step 7: Rodar a suíte completa e a verificação estática**
 
 Run: `pytest -v`
-Expected: PASS — 79 passed, e `tests/test_integration.py` aparece como skipped/deselected.
+Expected: PASS — 81 passed, e `tests/test_integration.py` aparece como skipped/deselected.
 
 Run: `python -m py_compile src/meet_notes/audio_backend_win.py src/meet_notes/windows_ui.py src/meet_notes/__main__.py`
 Expected: sem saída (os três arquivos compilam).

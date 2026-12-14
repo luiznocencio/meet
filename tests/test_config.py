@@ -39,6 +39,12 @@ def test_reads_all_keys(tmp_path):
     assert cfg.keep_audio is True
 
 
+def test_load_config_accepts_utf8_bom(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_bytes('\ufeffpasta_saida = "D:/Reuniões"\n'.encode("utf-8"))
+    assert load_config(path).output_dir == Path("D:/Reuniões")
+
+
 def test_default_config_path_uses_appdata():
     assert default_config_path({"APPDATA": "C:/Users/x/AppData/Roaming"}) == Path(
         "C:/Users/x/AppData/Roaming/meet-notes/config.toml"

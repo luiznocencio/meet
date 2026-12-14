@@ -31,7 +31,8 @@ def is_echo(mine: Segment, others: list[Segment]) -> bool:
         )
         if not overlaps:
             continue
-        ratio = SequenceMatcher(None, mine_norm, normalize(other.text)).ratio()
+        # autojunk=False: com 200+ caracteres, o autojunk ignora letras comuns e derruba a similaridade.
+        ratio = SequenceMatcher(None, mine_norm, normalize(other.text), autojunk=False).ratio()
         if ratio >= ECHO_SIMILARITY:
             return True
     return False

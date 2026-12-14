@@ -41,6 +41,20 @@ def test_echo_same_text_same_time_is_removed():
     ]
 
 
+def test_long_echo_with_small_differences_is_removed():
+    others = [Segment(20.0, 40.0, (
+        "Então pessoal, o fornecedor avisou que a entrega do material vai atrasar pelo menos duas semanas, "
+        "então a gente combinou de renegociar o prazo com o cliente e apresentar a nova data na reunião "
+        "de quinta-feira, junto com o orçamento revisado."
+    ))]
+    mine = Segment(20.5, 40.3, (
+        "entao pessoal o fornecedor avisou que a entrega do material vai atrasar pelo menos aí semanas "
+        "entao a gente combinou que renegociar o prazo com o cliente que entao a nova data na reuniao "
+        "de quinta feira junto com o orcamento revisado"
+    ))
+    assert is_echo(mine, others)
+
+
 def test_same_text_far_in_time_is_not_echo():
     others = [Segment(10.0, 12.0, "Concordo com isso.")]
     mine = Segment(60.0, 62.0, "Concordo com isso.")
